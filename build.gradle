@@ -1,0 +1,143 @@
+plugins {
+    id 'java-library'
+    id 'maven-publish'
+    id 'net.neoforged.moddev' version '2.0.150'
+}
+
+version = mod_version
+group = mod_group_id
+
+repositories {
+    mavenLocal()
+    exclusiveContent {
+        forRepository {
+            maven {
+                name = 'Modrinth'
+                url = 'https://api.modrinth.com/maven'
+            }
+        }
+        filter {
+            includeGroup 'maven.modrinth'
+        }
+    }
+    exclusiveContent {
+        forRepository {
+            maven {
+                name = 'CurseMaven'
+                url = 'https://cursemaven.com'
+            }
+        }
+        filter {
+            includeGroup 'curse.maven'
+        }
+    }
+    maven { name = 'Jared / JEI'; url = 'https://maven.blamejared.com/' }
+    maven { name = 'ModMaven'; url = 'https://modmaven.dev' }
+}
+
+base {
+    archivesName = mod_id
+}
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+
+neoForge {
+    version = project.neo_version
+
+    parchment {
+        mappingsVersion = project.parchment_mappings_version
+        minecraftVersion = project.parchment_minecraft_version
+    }
+
+    runs {
+        client {
+            client()
+            systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
+        }
+
+        server {
+            server()
+            programArgument '--nogui'
+            systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
+        }
+
+        data {
+            data()
+            programArguments.addAll(
+                '--mod', project.mod_id,
+                '--all',
+                '--output', file('src/generated/resources/').getAbsolutePath(),
+                '--existing', file('src/main/resources/').getAbsolutePath()
+            )
+        }
+
+        configureEach {
+            systemProperty 'forge.logging.markers', 'REGISTRIES'
+            logLevel = org.slf4j.event.Level.DEBUG
+        }
+    }
+
+    mods {
+        "${mod_id}" {
+            sourceSet(sourceSets.main)
+        }
+    }
+}
+
+sourceSets.main.resources { srcDir 'src/generated/resources' }
+
+configurations {
+    localRuntime
+    runtimeClasspath.extendsFrom localRuntime
+}
+
+dependencies {
+    // Compile-time APIs (JEI & Jade)
+    compileOnly "mezz.jei:jei-1.21.1-neoforge-api:${jei_version}"
+    compileOnly "maven.modrinth:jade:${jade_version}"
+
+    // Development client runtime mods (localRuntime keeps testRuntimeClasspath & POM clean)
+    if (project.findProperty('enable_dev_runtime_mods')?.toString()?.toBoolean()) {
+        // 1. Sodium — Chunk meshing & IDynamicBakedModel performance verification
+        localRuntime "maven.modrinth:sodium:${sodium_version}"
+
+        // 2. Iris Shaders — LabPBR normal/specular & translucent curved glass verification
+        localRuntime "maven.modrinth:iris:${iris_version}"
+
+        // 3. JEI (Just Enough Items) — Architect's Sawbench recipe category & transfer handler
+        localRuntime "mezz.jei:jei-1.21.1-neoforge:${jei_version}"
+
+        // 4. Jade — Custom IBlockComponentProvider HUD tooltips
+        localRuntime "maven.modrinth:jade:${jade_version}"
+
+        // 5. WorldEdit (NeoForge 1.21.1) — //copy, //paste, //rotate, //flip verification
+        localRuntime "maven.modrinth:worldedit:${worldedit_version}"
+
+        // 6. Building Gadgets 2 & Axiom — Drop compatible 1.21.1 NeoForge jars into run/mods/
+        //    to test Copy-Paste & Blueprints inside ./gradlew runClient.
+    }
+}
+
+tasks.withType(ProcessResources).configureEach {
+    def replaceProperties = [
+        minecraft_version      : minecraft_version,
+        minecraft_version_range: minecraft_version_range,
+        neo_version            : neo_version,
+        neo_version_range      : neo_version_range,
+        loader_version_range   : loader_version_range,
+        mod_id                 : mod_id,
+        mod_name               : mod_name,
+        mod_license            : mod_license,
+        mod_version            : mod_version,
+        mod_authors            : mod_authors,
+        mod_description        : mod_description
+    ]
+    inputs.properties replaceProperties
+    filesMatching('META-INF/neoforge.mods.toml') {
+        expand replaceProperties
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
