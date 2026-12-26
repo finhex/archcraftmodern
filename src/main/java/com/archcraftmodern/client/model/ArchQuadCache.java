@@ -25,7 +25,9 @@ public final class ArchQuadCache {
         BlockState mimicState,
         @Nullable RenderType renderType,
         boolean shadersActive,
-        boolean omitCurvedForBer
+        boolean omitCurvedForBer,
+        boolean isItemRender,
+        int texTransform
     ) {}
 
     public record QuadBuckets(
@@ -54,17 +56,24 @@ public final class ArchQuadCache {
         int[] tintIndices,
         Direction[] faceDirs,
         boolean emissive,
-        CurvedRenderKind renderKind
+        CurvedRenderKind renderKind,
+        int seamQuadCount,
+        byte[] seamDirIndices,
+        float[] seamVertexData,
+        float[] seamFaceNormals,
+        int[] seamTintIndices
     ) {
         public static final CurvedShaderMesh EMPTY = new CurvedShaderMesh(
-            0, new float[0], new float[0], new int[0], new Direction[0], false, CurvedRenderKind.SOLID
+            0, new float[0], new float[0], new int[0], new Direction[0], false, CurvedRenderKind.SOLID,
+            0, new byte[0], new float[0], new float[0], new int[0]
         );
     }
 
     public record CurvedKey(
         String shapeId,
         int stateHash,
-        BlockState mimicState
+        BlockState mimicState,
+        int texTransform
     ) {}
 
     private static final Cache<CacheKey, QuadBuckets> CACHE = CacheBuilder.newBuilder()

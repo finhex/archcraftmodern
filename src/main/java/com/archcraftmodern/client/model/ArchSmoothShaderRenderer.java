@@ -22,6 +22,12 @@ import net.minecraft.world.inventory.InventoryMenu;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.Vec3;
+import org.joml.Matrix4f;
+
+import java.util.Iterator;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Unified Curved & Sloped Smooth Renderer (BOTH Shaders OFF and Iris Shaders ON):
@@ -32,10 +38,63 @@ import net.minecraft.world.level.block.state.BlockState;
  *   seamlessly with ZERO block seams and ZERO darkening when solid blocks sit on top!
  * - Shaders ON (Iris + BSL/Complementary/Photon/Solas/etc.): Renders via gbuffers_block (DefaultVertexFormat.NEW_ENTITY)
  *   with true 32-bit GPU-interpolated smooth normals, real-time celestial de-banding, and 3x3x3 trilinear lightmaps!
+ * - Frame-0 Instant Placement Bridge: Newly placed ArchBlocks render immediately in RenderLevelStageEvent.AFTER_BLOCK_ENTITIES
+ *   while Sodium's async section BER list compiles, then automatically hand off on the first normal BER render with zero flicker!
  * - Purely flat axis-aligned shapes (slabs, stairs, beams, posts) return EMPTY in O(1) with zero BER overhead.
  */
 public class ArchSmoothShaderRenderer implements BlockEntityRenderer<ArchBlockEntity> {
+    private static final long PENDING_TTL_NANOS = 2_000_000_000L;
+    private static final ConcurrentHashMap<BlockPos, Long> PENDING_PLACEMENTS = new ConcurrentHashMap<>();
+
     public ArchSmoothShaderRenderer(BlockEntityRendererProvider.Context ctx) {}
+
+    public static void markRecentlyPlaced(BlockPos pos) {
+        if (pos != null && PENDING_PLACEMENTS.size() < 256) {
+            PENDING_PLACEMENTS.put(pos.immutable(), System.nanoTime());
+        }
+    }
+
+    public static void clearPendingPlacements() {
+        PENDING_PLACEMENTS.clear();
+    }
+
+    public static boolean hasPendingPlacements() {
+        return !PENDING_PLACEMENTS.isEmpty();
+    }
+
+    /**
+     * Frame-0 bridge invoked from ArchClientEvents (AFTER_BLOCK_ENTITIES): draws newly placed curved/sloped
+     * ArchBlocks immediately before Sodium finishes its async chunk section BER registration!
+     */
+    public static void renderPendingPlacements(Minecraft mc, float partialTick, PoseStack poseStack, Vec3 cam) {
+        if (PENDING_PLACEMENTS.isEmpty() || mc.level == null) {
+            return;
+        }
+        long now = System.nanoTime();
+        var bufferSource = mc.renderBuffers().bufferSource();
+        boolean drewAny = false;
+        Iterator<Map.Entry<BlockPos, Long>> it = PENDING_PLACEMENTS.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<BlockPos, Long> entry = it.next();
+            BlockPos pos = entry.getKey();
+            if (now - entry.getValue() > PENDING_TTL_NANOS) {
+                it.remove();
+                continue;
+            }
+            if (!(mc.level.getBlockEntity(pos) instanceof ArchBlockEntity be)) {
+                it.remove();
+                continue;
+            }
+            poseStack.pushPose();
+            poseStack.translate(pos.getX() - cam.x, pos.getY() - cam.y, pos.getZ() - cam.z);
+            renderBeInternal(be, partialTick, poseStack, bufferSource);
+            poseStack.popPose();
+            drewAny = true;
+        }
+        if (drewAny) {
+            bufferSource.endBatch();
+        }
+    }
 
     @Override
     public int getViewDistance() {
@@ -50,6 +109,19 @@ public class ArchSmoothShaderRenderer implements BlockEntityRenderer<ArchBlockEn
         MultiBufferSource bufferSource,
         int packedLight,
         int packedOverlay
+    ) {
+        // Hand-off: once Sodium/Vanilla starts rendering this BER normally, evict from Frame-0 bridge immediately!
+        if (!PENDING_PLACEMENTS.isEmpty()) {
+            PENDING_PLACEMENTS.remove(be.getBlockPos());
+        }
+        renderBeInternal(be, partialTick, poseStack, bufferSource);
+    }
+
+    private static void renderBeInternal(
+        ArchBlockEntity be,
+        float partialTick,
+        PoseStack poseStack,
+        MultiBufferSource bufferSource
     ) {
         Level level = be.getLevel();
         if (level == null) {
@@ -69,7 +141,7 @@ public class ArchSmoothShaderRenderer implements BlockEntityRenderer<ArchBlockEn
         Direction attachFace = state.getValue(ArchBlock.FACING);
         int spin = state.getValue(ArchBlock.SPIN);
         BlockState mimic = be.getMimicState();
-        ArchQuadCache.CurvedShaderMesh mesh = dynamicModel.getOrBuildCurvedShaderMesh(attachFace, spin, mimic);
+        ArchQuadCache.CurvedShaderMesh mesh = dynamicModel.getOrBuildCurvedShaderMesh(attachFace, spin, mimic, be.getTextureTransform());
         int quadCount = mesh.quadCount();
         if (quadCount == 0) {
             return;
@@ -91,11 +163,34 @@ public class ArchSmoothShaderRenderer implements BlockEntityRenderer<ArchBlockEn
         PoseStack.Pose pose = poseStack.last();
 
         BlockPos pos = be.getBlockPos();
+        // Exact 64-bit double camera-relative transform when pose matches main-camera world rendering
+        // (eliminates 1-ULP float32 seam cracks between pos+1.0 and (pos+1)+0.0 across adjacent curved blocks!).
+        Vec3 cam = mc.gameRenderer.getMainCamera().getPosition();
+        Matrix4f mat = pose.pose();
+        double baseX = pos.getX() - cam.x;
+        double baseY = pos.getY() - cam.y;
+        double baseZ = pos.getZ() - cam.z;
+        float expX = mat.m00() * (float) baseX + mat.m10() * (float) baseY + mat.m20() * (float) baseZ;
+        float expY = mat.m01() * (float) baseX + mat.m11() * (float) baseY + mat.m21() * (float) baseZ;
+        float expZ = mat.m02() * (float) baseX + mat.m12() * (float) baseY + mat.m22() * (float) baseZ;
+        boolean useExactWorldCoords =
+            Math.abs(mat.m30() - expX) < 0.01f
+            && Math.abs(mat.m31() - expY) < 0.01f
+            && Math.abs(mat.m32() - expZ) < 0.01f;
+        boolean isIdentityRot = useExactWorldCoords
+            && Math.abs(mat.m00() - 1.0f) < 1e-5f && Math.abs(mat.m11() - 1.0f) < 1e-5f && Math.abs(mat.m22() - 1.0f) < 1e-5f
+            && Math.abs(mat.m01()) < 1e-5f && Math.abs(mat.m02()) < 1e-5f
+            && Math.abs(mat.m10()) < 1e-5f && Math.abs(mat.m12()) < 1e-5f
+            && Math.abs(mat.m20()) < 1e-5f && Math.abs(mat.m21()) < 1e-5f;
         boolean emissive = mesh.emissive() || mimic.getLightEmission(level, pos) >= 15;
         int lightUvOffset = (!shadersActive && ArchIrisCompat.isSodiumLoaded()) ? 8 : 0;
         int fullBrightPacked = shadersActive
             ? LightTexture.FULL_BRIGHT
             : ((240 + lightUvOffset) | ((240 + lightUvOffset) << 16));
+        float shadeUp = level.getShade(Direction.UP, true);
+        float shadeDown = level.getShade(Direction.DOWN, true);
+        float shadeNS = level.getShade(Direction.NORTH, true);
+        float shadeEW = level.getShade(Direction.EAST, true);
 
         float[] skyGrid = null;
         float[] blkGrid = null;
@@ -154,16 +249,94 @@ public class ArchSmoothShaderRenderer implements BlockEntityRenderer<ArchBlockEn
             sunWeight = (night ? 0.28f : 0.62f) * skyExposure * horizonFade;
         }
 
-        float[] data = mesh.vertexData();
-        float[] fNormals = mesh.faceNormals();
-        int[] tints = mesh.tintIndices();
+        emitMeshQuads(
+            mesh.quadCount(), mesh.vertexData(), mesh.faceNormals(), mesh.tintIndices(), null, 0,
+            mc, level, pos, mimic, consumer, pose, mat, cam,
+            useExactWorldCoords, isIdentityRot, shadersActive, emissive, lightUvOffset, fullBrightPacked,
+            shadeUp, shadeDown, shadeNS, shadeEW,
+            skyGrid, blkGrid, solidGrid, baseSkyF, baseBlkF,
+            sx, sy, sz, sunWeight
+        );
 
+        // Emit recessed tangent seam-seal ribbons ONLY on boundary faces that directly touch an opaque neighbor
+        // (another opaque ArchBlock or full solid block like Concrete/Stone — never into Air, Water, or Glass!).
+        int seamCount = mesh.seamQuadCount();
+        if (seamCount > 0) {
+            int neighborMask = 0;
+            BlockPos.MutableBlockPos npos = new BlockPos.MutableBlockPos();
+            for (Direction d : Direction.values()) {
+                npos.setWithOffset(pos, d);
+                BlockState ns = level.getBlockState(npos);
+                boolean opaqueNeighbor = ns.isSolidRender(level, npos);
+                if (!opaqueNeighbor && ns.getBlock() instanceof ArchBlock) {
+                    if (level.getBlockEntity(npos) instanceof ArchBlockEntity nbe) {
+                        opaqueNeighbor = nbe.getMimicState().canOcclude();
+                    } else {
+                        opaqueNeighbor = true;
+                    }
+                }
+                if (opaqueNeighbor) {
+                    neighborMask |= (1 << d.get3DDataValue());
+                }
+            }
+            if (neighborMask != 0) {
+                emitMeshQuads(
+                    seamCount, mesh.seamVertexData(), mesh.seamFaceNormals(), mesh.seamTintIndices(),
+                    mesh.seamDirIndices(), neighborMask,
+                    mc, level, pos, mimic, consumer, pose, mat, cam,
+                    useExactWorldCoords, isIdentityRot, shadersActive, emissive, lightUvOffset, fullBrightPacked,
+                    shadeUp, shadeDown, shadeNS, shadeEW,
+                    skyGrid, blkGrid, solidGrid, baseSkyF, baseBlkF,
+                    sx, sy, sz, sunWeight
+                );
+            }
+        }
+    }
+
+    private static void emitMeshQuads(
+        int quadCount,
+        float[] data,
+        float[] fNormals,
+        int[] tints,
+        byte[] dirFilter,
+        int dirMask,
+        Minecraft mc,
+        Level level,
+        BlockPos pos,
+        BlockState mimic,
+        VertexConsumer consumer,
+        PoseStack.Pose pose,
+        Matrix4f mat,
+        Vec3 cam,
+        boolean useExactWorldCoords,
+        boolean isIdentityRot,
+        boolean shadersActive,
+        boolean emissive,
+        int lightUvOffset,
+        int fullBrightPacked,
+        float shadeUp,
+        float shadeDown,
+        float shadeNS,
+        float shadeEW,
+        float[] skyGrid,
+        float[] blkGrid,
+        boolean[] solidGrid,
+        float baseSkyF,
+        float baseBlkF,
+        float sx,
+        float sy,
+        float sz,
+        float sunWeight
+    ) {
         int lastTintIdx = Integer.MIN_VALUE;
         float r = 1.0f;
         float g = 1.0f;
         float b = 1.0f;
 
         for (int q = 0; q < quadCount; q++) {
+            if (dirFilter != null && (dirMask & (1 << dirFilter[q])) == 0) {
+                continue;
+            }
             int tintIdx = tints[q];
             if (tintIdx != lastTintIdx) {
                 lastTintIdx = tintIdx;
@@ -239,6 +412,8 @@ public class ArchSmoothShaderRenderer implements BlockEntityRenderer<ArchBlockEn
                     }
                     float s = wSum > 1e-4f ? (sSum / wSum) : baseSkyF;
                     float bl = wSum > 1e-4f ? (bSum / wSum) : baseBlkF;
+                    // Exact lightmap UV2 coordinates: adds +8 texel-center offset when Sodium is loaded (shaders OFF)
+                    // so Vanilla rendertype_solid matches Sodium's block_layer_opaque lightmap sampling 1:1 across 0..15!
                     int blockUv = Math.clamp(Math.round(bl * 16.0f) + lightUvOffset, lightUvOffset, 240 + lightUvOffset);
                     int skyUv = Math.clamp(Math.round(s * 16.0f) + lightUvOffset, lightUvOffset, 240 + lightUvOffset);
                     light = blockUv | (skyUv << 16);
@@ -248,29 +423,48 @@ public class ArchSmoothShaderRenderer implements BlockEntityRenderer<ArchBlockEn
                         float lVert = evalShaderDiffuse(nx, ny, nz, sx, sy, sz, sunWeight);
                         shadeFactor = Math.clamp(0.95f * (lVert / Math.max(0.25f, lFlat)), 0.78f, 1.0f);
                     } else {
-                        // Pure world-normal C1 sky-hemisphere directional shade matching Vanilla Concrete on all 6 axes
-                        // (UP=1.0, N/S=0.8, E/W=0.6, DOWN=0.5) with zero entity diffuse lighting distortion!
+                        // True C-infinity world-normal sky-hemisphere directional shade matching Vanilla/Sodium on all 6 axes
+                        // (UP=1.0, N/S=0.8, E/W=0.6, DOWN=0.5) with continuous value AND continuous slope across ny=0 seams!
                         float h2 = nx * nx + nz * nz;
-                        float horiz = h2 > 1e-6f ? (nx * nx * 0.60f + nz * nz * 0.80f) / h2 : 0.70f;
-                        shadeFactor = ny >= 0.0f
-                            ? horiz + (1.0f - horiz) * (ny * (1.25f - 0.25f * ny))
-                            : horiz - (horiz - 0.50f) * (-ny);
+                        float horiz = h2 > 1e-6f ? (nx * nx * shadeEW + nz * nz * shadeNS) / h2 : 0.5f * (shadeEW + shadeNS);
+                        float nyClamped = Math.clamp(ny, -1.0f, 1.0f);
+                        shadeFactor = horiz
+                            + 0.5f * (shadeUp - shadeDown) * nyClamped
+                            + (0.5f * (shadeUp + shadeDown) - horiz) * nyClamped * nyClamped;
                     }
                 }
 
-                if (shadersActive) {
-                    consumer.addVertex(pose, px, py, pz)
-                        .setColor(r * shadeFactor, g * shadeFactor, b * shadeFactor, 1.0f)
-                        .setUv(data[o + 3], data[o + 4])
-                        .setOverlay(OverlayTexture.NO_OVERLAY)
-                        .setLight(light)
-                        .setNormal(pose, nx, ny, nz);
+                VertexConsumer vc;
+                if (useExactWorldCoords) {
+                    double dx = (pos.getX() + (double) px) - cam.x;
+                    double dy = (pos.getY() + (double) py) - cam.y;
+                    double dz = (pos.getZ() + (double) pz) - cam.z;
+                    float vx;
+                    float vy;
+                    float vz;
+                    if (isIdentityRot) {
+                        vx = (float) dx;
+                        vy = (float) dy;
+                        vz = (float) dz;
+                    } else {
+                        vx = (float) (mat.m00() * dx + mat.m10() * dy + mat.m20() * dz);
+                        vy = (float) (mat.m01() * dx + mat.m11() * dy + mat.m21() * dz);
+                        vz = (float) (mat.m02() * dx + mat.m12() * dy + mat.m22() * dz);
+                    }
+                    vc = consumer.addVertex(vx, vy, vz);
                 } else {
-                    consumer.addVertex(pose, px, py, pz)
-                        .setColor(r * shadeFactor, g * shadeFactor, b * shadeFactor, 1.0f)
-                        .setUv(data[o + 3], data[o + 4])
-                        .setLight(light)
-                        .setNormal(pose, nx, ny, nz);
+                    vc = consumer.addVertex(pose, px, py, pz);
+                }
+                vc.setColor(r * shadeFactor, g * shadeFactor, b * shadeFactor, 1.0f)
+                    .setUv(data[o + 3], data[o + 4]);
+                if (shadersActive) {
+                    vc.setOverlay(OverlayTexture.NO_OVERLAY);
+                }
+                vc.setLight(light);
+                if (isIdentityRot) {
+                    vc.setNormal(nx, ny, nz);
+                } else {
+                    vc.setNormal(pose, nx, ny, nz);
                 }
             }
         }

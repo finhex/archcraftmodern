@@ -1,12 +1,16 @@
 package com.archcraftmodern.block;
 
+import com.archcraftmodern.compat.ArchBuildingGadgetsCompat;
+import com.archcraftmodern.item.BlockSettingsData;
 import com.archcraftmodern.registry.ArchDataComponents;
 import com.archcraftmodern.registry.ShapeDefinition;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.context.BlockPlaceContext;
 import net.minecraft.world.level.BlockGetter;
@@ -29,11 +33,16 @@ import net.minecraft.world.level.block.state.properties.DirectionProperty;
 import net.minecraft.world.level.block.state.properties.IntegerProperty;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.material.Fluids;
+import net.minecraft.world.level.storage.loot.LootParams;
+import net.minecraft.world.level.storage.loot.parameters.LootContextParams;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.shapes.CollisionContext;
+import net.minecraft.world.phys.shapes.EntityCollisionContext;
 import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
 import org.jetbrains.annotations.Nullable;
+
+import java.util.List;
 
 /**
  * Full 24-orientation architectural block (6 attached faces x 4 spins per face + WATERLOGGED).
@@ -113,8 +122,21 @@ public class ArchBlock extends Block implements EntityBlock, SimpleWaterloggedBl
     @Override
     public BlockState getStateForPlacement(BlockPlaceContext ctx) {
         FluidState fluid = ctx.getLevel().getFluidState(ctx.getClickedPos());
+        BlockSettingsData baked = ctx.getItemInHand().get(ArchDataComponents.BLOCK_SETTINGS.get());
+        if (baked != null && baked.lockOrientation()) {
+            return this.defaultBlockState()
+                .setValue(FACING, baked.attachFace())
+                .setValue(SPIN, baked.spin() & 3)
+                .setValue(WATERLOGGED, fluid.getType() == Fluids.WATER);
+        }
+        boolean placingViaTool = ctx.getPlayer() != null
+            && ctx.getPlayer().getItemInHand(ctx.getHand()).getItem() != ctx.getItemInHand().getItem();
+        int bakedSpin = baked != null ? (baked.spin() & 3) : 0;
+        int spinOffset = placingViaTool
+            ? (bakedSpin != 0 ? bakedSpin : ArchPlacement.getPlayerSpinOffset(ctx.getPlayer().getUUID()))
+            : bakedSpin;
+        int faceMode = placingViaTool ? ArchPlacement.getPlayerFaceMode(ctx.getPlayer().getUUID()) : 0;
         boolean sneaking = ctx.getPlayer() != null && ctx.getPlayer().isShiftKeyDown();
-        int spinOffset = ctx.getPlayer() != null ? ArchPlacement.getPlayerSpinOffset(ctx.getPlayer().getUUID()) : 0;
         ArchPlacement.Result orient = ArchPlacement.orient(
             ctx.getLevel(),
             ctx.getClickedPos(),
@@ -123,6 +145,7 @@ public class ArchBlock extends Block implements EntityBlock, SimpleWaterloggedBl
             ctx.getHorizontalDirection(),
             sneaking,
             spinOffset,
+            faceMode,
             this.definition
         );
         return this.defaultBlockState()
@@ -132,17 +155,24 @@ public class ArchBlock extends Block implements EntityBlock, SimpleWaterloggedBl
     }
 
     @Override
+    protected void onPlace(BlockState state, Level level, BlockPos pos, BlockState oldState, boolean movedByPiston) {
+        super.onPlace(state, level, pos, oldState, movedByPiston);
+        if (!movedByPiston && !oldState.is(this) && level instanceof ServerLevel serverLevel) {
+            ArchBuildingGadgetsCompat.onArchBlockPlaced(serverLevel, pos, state);
+        }
+    }
+
+    @Override
     public void setPlacedBy(Level level, BlockPos pos, BlockState state, @Nullable LivingEntity placer, ItemStack stack) {
         super.setPlacedBy(level, pos, state, placer, stack);
         if (level.getBlockEntity(pos) instanceof ArchBlockEntity be) {
+            be.markExplicitData();
             BlockState mimic = stack.get(ArchDataComponents.MIMIC_STATE.get());
-            if (mimic != null && !mimic.isAir()) {
-                be.setMimicState(mimic);
-            }
             BlockState secondary = stack.get(ArchDataComponents.SECONDARY_MIMIC_STATE.get());
-            if (secondary != null && !secondary.isAir()) {
-                be.setSecondaryMimicState(secondary);
-            }
+            BlockSettingsData baked = stack.get(ArchDataComponents.BLOCK_SETTINGS.get());
+            Integer tex = baked != null ? baked.textureTransform() : null;
+            // Atomic batch update: no-op if ArchBlockItem.updateCustomBlockEntityTag already applied identical data!
+            be.applyPlacementData(mimic, secondary, tex);
         }
     }
 
@@ -222,13 +252,49 @@ public class ArchBlock extends Block implements EntityBlock, SimpleWaterloggedBl
     }
 
     @Override
+    protected List<ItemStack> getDrops(BlockState state, LootParams.Builder params) {
+        Float explosionRadius = params.getOptionalParameter(LootContextParams.EXPLOSION_RADIUS);
+        if (explosionRadius != null && explosionRadius > 0.0f
+            && params.getLevel().getRandom().nextFloat() > 1.0f / explosionRadius) {
+            return List.of();
+        }
+        ItemStack drop = new ItemStack(this);
+        BlockEntity be = params.getOptionalParameter(LootContextParams.BLOCK_ENTITY);
+        if (be instanceof ArchBlockEntity archBe) {
+            BlockState mimic = archBe.getMimicState();
+            if (mimic != null && !mimic.isAir()) {
+                drop.set(ArchDataComponents.MIMIC_STATE.get(), mimic);
+            }
+            BlockState secondary = archBe.getSecondaryMimicState();
+            if (secondary != null && !secondary.isAir()) {
+                drop.set(ArchDataComponents.SECONDARY_MIMIC_STATE.get(), secondary);
+            }
+            int tex = archBe.getTextureTransform();
+            if (tex != 0) {
+                drop.set(ArchDataComponents.BLOCK_SETTINGS.get(), new BlockSettingsData(false, Direction.DOWN, 0, tex));
+            }
+        }
+        return List.of(drop);
+    }
+
+    @Override
     public ItemStack getCloneItemStack(BlockState state, HitResult target, LevelReader level, BlockPos pos, Player player) {
         ItemStack stack = super.getCloneItemStack(state, target, level, pos, player);
+        Direction face = state.getValue(FACING);
+        int spin = state.getValue(SPIN) & 3;
+        int tex = 0;
         if (level.getBlockEntity(pos) instanceof ArchBlockEntity be) {
             stack.set(ArchDataComponents.MIMIC_STATE.get(), be.getMimicState());
             if (be.getSecondaryMimicState() != null) {
                 stack.set(ArchDataComponents.SECONDARY_MIMIC_STATE.get(), be.getSecondaryMimicState());
             }
+            tex = be.getTextureTransform();
+        }
+        boolean exactClone = (player == null || player.getAbilities().instabuild);
+        if (exactClone) {
+            stack.set(ArchDataComponents.BLOCK_SETTINGS.get(), new BlockSettingsData(true, face, spin, tex));
+        } else if (tex != 0) {
+            stack.set(ArchDataComponents.BLOCK_SETTINGS.get(), new BlockSettingsData(false, Direction.DOWN, 0, tex));
         }
         return stack;
     }
@@ -260,9 +326,20 @@ public class ArchBlock extends Block implements EntityBlock, SimpleWaterloggedBl
         return cached;
     }
 
+    private static boolean isHoldingArchBlock(CollisionContext context) {
+        if (context instanceof EntityCollisionContext ecc && ecc.getEntity() instanceof LivingEntity living) {
+            return (living.getMainHandItem().getItem() instanceof BlockItem b1 && b1.getBlock() instanceof ArchBlock)
+                || (living.getOffhandItem().getItem() instanceof BlockItem b2 && b2.getBlock() instanceof ArchBlock);
+        }
+        return false;
+    }
+
     @Override
     protected VoxelShape getShape(BlockState state, BlockGetter level, BlockPos pos, CollisionContext context) {
-        return getShapeForState(state);
+        // When holding an ArchBlock, use the clean 6-sided outer selection AABB so ALL 6 sides click & place cleanly
+        // (while ArchClientEvents draws the real collision wireframe visually!).
+        // When NOT holding an ArchBlock, use the exact original real collision shape for raycasts & interaction!
+        return isHoldingArchBlock(context) ? getShapeForState(state) : getCollisionShapeForState(state);
     }
 
     @Override

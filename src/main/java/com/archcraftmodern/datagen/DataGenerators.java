@@ -27,7 +27,8 @@ public final class DataGenerators {
 
         // Server Providers
         gen.addProvider(event.includeServer(), new ArchLootTableProvider(output, lookup));
-        gen.addProvider(event.includeServer(), new ArchBlockTagsProvider(output, lookup, helper));
+        ArchBlockTagsProvider blockTags = gen.addProvider(event.includeServer(), new ArchBlockTagsProvider(output, lookup, helper));
+        gen.addProvider(event.includeServer(), new ArchItemTagsProvider(output, lookup, blockTags.contentsGetter(), helper));
         gen.addProvider(event.includeServer(), new ArchRecipeProvider(output, lookup));
     }
 }

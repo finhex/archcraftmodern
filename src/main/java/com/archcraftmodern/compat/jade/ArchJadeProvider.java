@@ -41,6 +41,12 @@ public enum ArchJadeProvider implements IBlockComponentProvider {
         tooltip.add(Component.translatable("jade.archcraftmodern.orientation", faceLabel + " / " + spinDeg + "°")
             .withStyle(ChatFormatting.DARK_GRAY));
 
+        if (accessor.getBlockEntity() instanceof ArchBlockEntity be && be.getTextureTransform() != 0) {
+            tooltip.add(Component.translatable("jade.archcraftmodern.texture",
+                ArchBlockEntity.formatTextureTransform(be.getTextureTransform()))
+                .withStyle(ChatFormatting.YELLOW));
+        }
+
         if (state.getValue(ArchBlock.WATERLOGGED)) {
             tooltip.add(Component.translatable("jade.archcraftmodern.waterlogged")
                 .withStyle(ChatFormatting.BLUE));

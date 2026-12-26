@@ -44,6 +44,7 @@ import java.util.Map;
 public class DynamicArchModel extends BakedModelWrapper<BakedModel> implements IDynamicBakedModel {
     private final String shapeId;
     private final boolean hasNonFlatGeometry;
+    private final boolean modelWithinUnitBounds;
     private final ItemOverrides dynamicOverrides;
 
     private record FaceTexture(TextureAtlasSprite sprite, int tintIndex) {}
@@ -52,6 +53,7 @@ public class DynamicArchModel extends BakedModelWrapper<BakedModel> implements I
         super(originalModel);
         this.shapeId = shapeId;
         this.hasNonFlatGeometry = detectNonFlatGeometry(originalModel);
+        this.modelWithinUnitBounds = detectModelWithinUnitBounds(originalModel);
         this.dynamicOverrides = new ItemOverrides() {
             @Nullable
             @Override
@@ -63,6 +65,28 @@ public class DynamicArchModel extends BakedModelWrapper<BakedModel> implements I
                 return new ItemMimicWrapper(DynamicArchModel.this, mimic);
             }
         };
+    }
+
+    private static boolean detectModelWithinUnitBounds(BakedModel model) {
+        RandomSource rand = RandomSource.create(42L);
+        List<BakedQuad> quads = new ArrayList<>(model.getQuads(null, null, rand, ModelData.EMPTY, null));
+        for (Direction d : Direction.values()) {
+            quads.addAll(model.getQuads(null, d, rand, ModelData.EMPTY, null));
+        }
+        final float eps = 1e-4f;
+        for (BakedQuad quad : quads) {
+            int[] vertices = quad.getVertices();
+            for (int v = 0; v < 4; v++) {
+                int o = v * 8;
+                float px = Float.intBitsToFloat(vertices[o]);
+                float py = Float.intBitsToFloat(vertices[o + 1]);
+                float pz = Float.intBitsToFloat(vertices[o + 2]);
+                if (px < -eps || px > 1.0f + eps || py < -eps || py > 1.0f + eps || pz < -eps || pz > 1.0f + eps) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     private static boolean detectNonFlatGeometry(BakedModel model) {
@@ -141,6 +165,13 @@ public class DynamicArchModel extends BakedModelWrapper<BakedModel> implements I
     }
 
     @Override
+    public boolean isCustomRenderer() {
+        // Routes all ArchBlock items (Sawbench UI, Inventory, Hotbar, Creative Tab, JEI, 1st/3rd-person Hand)
+        // through ArchItemRenderer so top-lit slopes/curves render brightly across Vanilla, Sodium 0.6, and Iris Shaders!
+        return true;
+    }
+
+    @Override
     public ItemOverrides getOverrides() {
         return dynamicOverrides;
     }
@@ -204,41 +235,72 @@ public class DynamicArchModel extends BakedModelWrapper<BakedModel> implements I
         }
         int orientHash = attachFace.get3DDataValue() * 4 + spin;
         boolean shadersActive = ArchIrisCompat.isShaderPackInUse();
-        // When Sodium/Vanilla compiles a world terrain chunk (state != null && renderType != null) on ANY curved
-        // or sloped shape, offload non-flat-axis-aligned quads to ArchSmoothShaderRenderer (BOTH shaders OFF and ON!):
-        // - Shaders OFF: eliminates Sodium 0.6's flat block-by-block skylight stepping on OBJ curves/slopes via exact
-        //   3x3x3 trilinear 240-step lightmap interpolation matching adjacent Vanilla Concrete under trees & roofs!
-        // - Shaders ON: preserves true 32-bit GPU-interpolated smooth normals + real-time celestial de-banding!
-        // Items in GUI/Hand and Ghost Previews pass renderType == null and keep all quads intact.
-        boolean omitCurvedForBer = hasNonFlatGeometry && state != null && renderType != null;
-        var key = new ArchQuadCache.CacheKey(shapeId, orientHash, targetMimic, renderType, shadersActive, omitCurvedForBer);
+        // When Sodium/Vanilla compiles a real world terrain chunk (state != null && renderType != null && live
+        // ArchBlockEntity ModelData) on ANY curved/sloped shape, offload non-flat quads to ArchSmoothShaderRenderer.
+        // External preview/schematic renderers (Building Gadgets 2 VBORenderer, Create, Litematica) pass
+        // ModelData.EMPTY without WORLD_CHUNK_MESH_PROPERTY and do NOT run BERs, so they receive 100% of curved quads!
+        boolean hasWorldBer = Boolean.TRUE.equals(extraData.get(ArchBlockEntity.WORLD_CHUNK_MESH_PROPERTY));
+        boolean omitCurvedForBer = hasNonFlatGeometry && state != null && renderType != null && hasWorldBer;
+        boolean isItemRender = (state == null);
+        Integer texTransformBoxed = extraData.get(ArchBlockEntity.TEXTURE_TRANSFORM_PROPERTY);
+        int texTransform = texTransformBoxed != null ? texTransformBoxed : 0;
+        var key = new ArchQuadCache.CacheKey(shapeId, orientHash, targetMimic, renderType, shadersActive, omitCurvedForBer, isItemRender, texTransform);
 
         final Direction fAttach = attachFace;
         final int fSpin = spin;
         final boolean fShaders = shadersActive;
         final boolean fOmitCurved = omitCurvedForBer;
+        final boolean fItemRender = isItemRender;
+        final int fTexTransform = texTransform;
         ArchQuadCache.QuadBuckets buckets = ArchQuadCache.getOrCompute(
             key,
-            () -> bakeRemappedQuads(fAttach, fSpin, rand, targetMimic, fShaders, fOmitCurved)
+            () -> bakeRemappedQuads(fAttach, fSpin, rand, targetMimic, fShaders, fOmitCurved, fItemRender, fTexTransform)
         );
         return buckets.forSide(side);
+    }
+
+    /**
+     * Bright item-renderer quad lookup supporting preset-oriented ArchBlocks (attachFace + spin + textureTransform)
+     * with isItemRender = true so GUI/hand/Jade/workbench icons never receive dark world hemisphere vertex shading.
+     */
+    public List<BakedQuad> getItemQuads(
+        Direction attachFace,
+        int spin,
+        BlockState mimic,
+        int texTransform,
+        RandomSource rand
+    ) {
+        BlockState targetMimic = (mimic == null || mimic.isAir()) ? Blocks.WHITE_CONCRETE.defaultBlockState() : mimic;
+        int cleanSpin = spin & 3;
+        int orientHash = attachFace.get3DDataValue() * 4 + cleanSpin;
+        boolean shadersActive = ArchIrisCompat.isShaderPackInUse();
+        var key = new ArchQuadCache.CacheKey(shapeId, orientHash, targetMimic, null, shadersActive, false, true, texTransform);
+        ArchQuadCache.QuadBuckets buckets = ArchQuadCache.getOrCompute(
+            key,
+            () -> bakeRemappedQuads(attachFace, cleanSpin, rand, targetMimic, shadersActive, false, true, texTransform)
+        );
+        List<BakedQuad> out = new ArrayList<>(buckets.forSide(null));
+        for (Direction d : Direction.values()) {
+            out.addAll(buckets.forSide(d));
+        }
+        return out;
     }
 
     /**
      * Returns a cached, pre-unpacked curved/sloped mesh for ArchSmoothShaderRenderer (both shaders OFF and ON).
      * Purely axis-aligned shapes (slabs, stairs, beams, posts) return CurvedShaderMesh.EMPTY in O(1) with zero overhead.
      */
-    public ArchQuadCache.CurvedShaderMesh getOrBuildCurvedShaderMesh(Direction attachFace, int spin, BlockState mimic) {
+    public ArchQuadCache.CurvedShaderMesh getOrBuildCurvedShaderMesh(Direction attachFace, int spin, BlockState mimic, int texTransform) {
         if (!hasNonFlatGeometry) {
             return ArchQuadCache.CurvedShaderMesh.EMPTY;
         }
         BlockState targetMimic = (mimic == null || mimic.isAir()) ? Blocks.WHITE_CONCRETE.defaultBlockState() : mimic;
         int orientHash = attachFace.get3DDataValue() * 4 + spin;
-        var key = new ArchQuadCache.CurvedKey(shapeId, orientHash, targetMimic);
-        return ArchQuadCache.getOrComputeCurved(key, () -> bakeCurvedShaderMesh(attachFace, spin, targetMimic));
+        var key = new ArchQuadCache.CurvedKey(shapeId, orientHash, targetMimic, texTransform);
+        return ArchQuadCache.getOrComputeCurved(key, () -> bakeCurvedShaderMesh(attachFace, spin, targetMimic, texTransform));
     }
 
-    private ArchQuadCache.CurvedShaderMesh bakeCurvedShaderMesh(Direction attachFace, int spin, BlockState mimic) {
+    private ArchQuadCache.CurvedShaderMesh bakeCurvedShaderMesh(Direction attachFace, int spin, BlockState mimic, int texTransform) {
         RandomSource rand = RandomSource.create(42L);
         BakedModel mimicModel = Minecraft.getInstance().getBlockRenderer().getBlockModel(mimic);
         TextureAtlasSprite fallbackSprite = mimicModel.getParticleIcon(ModelData.EMPTY);
@@ -272,7 +334,7 @@ public class DynamicArchModel extends BakedModelWrapper<BakedModel> implements I
             Direction localDir = quad.getDirection() != null ? quad.getDirection() : Direction.NORTH;
             Direction worldDir = ArchOrientation.transformDirection(attachFace, spin, localDir);
             FaceTexture target = faceCache.computeIfAbsent(worldDir, d -> resolveMimicFace(mimicModel, mimic, d, rand, fallbackSprite));
-            extractIfCurved(quad, attachFace, spin, rotate, worldDir, target.sprite(), target.tintIndex(), tmp, curvedVerts, curvedFaceNormals, curvedTints, curvedDirs);
+            extractIfCurved(quad, attachFace, spin, rotate, worldDir, target.sprite(), target.tintIndex(), texTransform, tmp, curvedVerts, curvedFaceNormals, curvedTints, curvedDirs);
         }
 
         int count = curvedVerts.size();
@@ -290,7 +352,142 @@ public class DynamicArchModel extends BakedModelWrapper<BakedModel> implements I
             tints[i] = curvedTints.get(i);
             dirs[i] = curvedDirs.get(i);
         }
-        return new ArchQuadCache.CurvedShaderMesh(count, flat, fNormals, tints, dirs, emissive, renderKind);
+
+        // Pre-bake recessed tangent seam-seal ribbons ONLY for opaque SOLID meshes so 1-pixel
+        // BER<->BER and BER<->Sodium quantization/T-junction cracks NEVER show background pixels,
+        // with zero Z-fighting (strictly recessed along -normal) and zero air/glass protrusion!
+        if (renderKind != ArchQuadCache.CurvedRenderKind.SOLID) {
+            return new ArchQuadCache.CurvedShaderMesh(
+                count, flat, fNormals, tints, dirs, emissive, renderKind,
+                0, new byte[0], new float[0], new float[0], new int[0]
+            );
+        }
+
+        List<Byte> seamDirsList = new ArrayList<>();
+        List<float[]> seamVertsList = new ArrayList<>();
+        List<float[]> seamFaceNormalsList = new ArrayList<>();
+        List<Integer> seamTintsList = new ArrayList<>();
+
+        final float edgeEps = 1.5e-4f;
+        final float recessedIn = 0.0016f;
+        final float overlapBack = 0.0020f;
+        final float overlapExt = 0.0025f;
+
+        for (int i = 0; i < count; i++) {
+            float[] qd = curvedVerts.get(i);
+            float[] fn = curvedFaceNormals.get(i);
+            float fx = fn[0];
+            float fy = fn[1];
+            float fz = fn[2];
+            int qTint = tints[i];
+
+            for (int a = 0; a < 4; a++) {
+                int b = (a + 1) & 3;
+                int oa = a * 8;
+                int ob = b * 8;
+                float ax = qd[oa], ay = qd[oa + 1], az = qd[oa + 2];
+                float bx = qd[ob], by = qd[ob + 1], bz = qd[ob + 2];
+                float ex = bx - ax, ey = by - ay, ez = bz - az;
+                if (ex * ex + ey * ey + ez * ez < 1e-8f) {
+                    continue;
+                }
+
+                for (Direction bd : Direction.values()) {
+                    boolean onPlane = switch (bd) {
+                        case WEST  -> ax <= edgeEps && bx <= edgeEps;
+                        case EAST  -> ax >= 1.0f - edgeEps && bx >= 1.0f - edgeEps;
+                        case DOWN  -> ay <= edgeEps && by <= edgeEps;
+                        case UP    -> ay >= 1.0f - edgeEps && by >= 1.0f - edgeEps;
+                        case NORTH -> az <= edgeEps && bz <= edgeEps;
+                        case SOUTH -> az >= 1.0f - edgeEps && bz >= 1.0f - edgeEps;
+                    };
+                    if (!onPlane) {
+                        continue;
+                    }
+                    float dx = bd.getStepX();
+                    float dy = bd.getStepY();
+                    float dz = bd.getStepZ();
+                    float dn = dx * fx + dy * fy + dz * fz;
+                    float tx = dx - dn * fx;
+                    float ty = dy - dn * fy;
+                    float tz = dz - dn * fz;
+                    float tLen = (float) Math.sqrt(tx * tx + ty * ty + tz * tz);
+                    if (tLen < 0.35f) {
+                        continue;
+                    }
+                    tx /= tLen;
+                    ty /= tLen;
+                    tz /= tLen;
+                    if (tx * dx + ty * dy + tz * dz < 0.25f) {
+                        continue;
+                    }
+
+                    // Recessed backing vertices strictly behind the curved quad along -faceNormal
+                    float aInX = ax - recessedIn * fx;
+                    float aInY = ay - recessedIn * fy;
+                    float aInZ = az - recessedIn * fz;
+                    float bInX = bx - recessedIn * fx;
+                    float bInY = by - recessedIn * fy;
+                    float bInZ = bz - recessedIn * fz;
+
+                    float a0x = aInX - overlapBack * tx, a0y = aInY - overlapBack * ty, a0z = aInZ - overlapBack * tz;
+                    float b0x = bInX - overlapBack * tx, b0y = bInY - overlapBack * ty, b0z = bInZ - overlapBack * tz;
+                    float b1x = bInX + overlapExt * tx,  b1y = bInY + overlapExt * ty,  b1z = bInZ + overlapExt * tz;
+                    float a1x = aInX + overlapExt * tx,  a1y = aInY + overlapExt * ty,  a1z = aInZ + overlapExt * tz;
+
+                    // Choose winding strictly matching +faceNormal so GL_CULL_FACE culls from behind
+                    float cx = ey * tz - ez * ty;
+                    float cy = ez * tx - ex * tz;
+                    float cz = ex * ty - ey * tx;
+                    boolean posWind = (cx * fx + cy * fy + cz * fz) >= 0.0f;
+
+                    float[] sq = new float[32];
+                    if (posWind) {
+                        writeSeamVertex(sq, 0, a0x, a0y, a0z, qd, oa);
+                        writeSeamVertex(sq, 1, b0x, b0y, b0z, qd, ob);
+                        writeSeamVertex(sq, 2, b1x, b1y, b1z, qd, ob);
+                        writeSeamVertex(sq, 3, a1x, a1y, a1z, qd, oa);
+                    } else {
+                        writeSeamVertex(sq, 0, a0x, a0y, a0z, qd, oa);
+                        writeSeamVertex(sq, 1, a1x, a1y, a1z, qd, oa);
+                        writeSeamVertex(sq, 2, b1x, b1y, b1z, qd, ob);
+                        writeSeamVertex(sq, 3, b0x, b0y, b0z, qd, ob);
+                    }
+                    seamDirsList.add((byte) bd.get3DDataValue());
+                    seamVertsList.add(sq);
+                    seamFaceNormalsList.add(fn);
+                    seamTintsList.add(qTint);
+                }
+            }
+        }
+
+        int seamCount = seamVertsList.size();
+        byte[] seamDirs = new byte[seamCount];
+        float[] seamFlat = new float[seamCount * 32];
+        float[] seamFNormals = new float[seamCount * 3];
+        int[] seamTints = new int[seamCount];
+        for (int i = 0; i < seamCount; i++) {
+            seamDirs[i] = seamDirsList.get(i);
+            System.arraycopy(seamVertsList.get(i), 0, seamFlat, i * 32, 32);
+            System.arraycopy(seamFaceNormalsList.get(i), 0, seamFNormals, i * 3, 3);
+            seamTints[i] = seamTintsList.get(i);
+        }
+        return new ArchQuadCache.CurvedShaderMesh(
+            count, flat, fNormals, tints, dirs, emissive, renderKind,
+            seamCount, seamDirs, seamFlat, seamFNormals, seamTints
+        );
+    }
+
+    private static void writeSeamVertex(float[] dst, int slot, float x, float y, float z, float[] src, int srcOff) {
+        int o = slot * 8;
+        dst[o] = x;
+        dst[o + 1] = y;
+        dst[o + 2] = z;
+        dst[o + 3] = src[srcOff + 3];
+        dst[o + 4] = src[srcOff + 4];
+        dst[o + 5] = src[srcOff + 5];
+        dst[o + 6] = src[srcOff + 6];
+        dst[o + 7] = src[srcOff + 7];
     }
 
     private static void extractIfCurved(
@@ -301,6 +498,7 @@ public class DynamicArchModel extends BakedModelWrapper<BakedModel> implements I
         Direction worldDir,
         TextureAtlasSprite newSprite,
         int tintIndex,
+        int texTransform,
         float[] tmp,
         List<float[]> outVerts,
         List<float[]> outFaceNormals,
@@ -321,6 +519,7 @@ public class DynamicArchModel extends BakedModelWrapper<BakedModel> implements I
         float newVSpan = newSprite.getV1() - newV0;
 
         float[] qData = new float[32];
+        float[] uvTmp = new float[2];
         float[] pxArr = new float[4];
         float[] pyArr = new float[4];
         float[] pzArr = new float[4];
@@ -351,8 +550,9 @@ public class DynamicArchModel extends BakedModelWrapper<BakedModel> implements I
             float vv = Float.intBitsToFloat(vertices[offset + 5]);
             float normU = Math.clamp((u - oldU0) / oldUSpan, 0.0f, 1.0f);
             float normV = Math.clamp((vv - oldV0) / oldVSpan, 0.0f, 1.0f);
-            float mappedU = newU0 + normU * newUSpan;
-            float mappedV = newV0 + normV * newVSpan;
+            applyTextureTransform(normU, normV, texTransform, uvTmp);
+            float mappedU = newU0 + uvTmp[0] * newUSpan;
+            float mappedV = newV0 + uvTmp[1] * newVSpan;
 
             int packed = vertices[offset + 7];
             float nx = ((byte) (packed & 0xFF)) / 127.0f;
@@ -499,12 +699,12 @@ public class DynamicArchModel extends BakedModelWrapper<BakedModel> implements I
         float maxZ = Math.max(Math.max(pzArr[0], pzArr[1]), Math.max(pzArr[2], pzArr[3]));
         float eps = 1e-4f;
         return switch (finalDir) {
-            case DOWN  -> maxY <= eps;
-            case UP    -> minY >= 1.0f - eps;
-            case NORTH -> maxZ <= eps;
-            case SOUTH -> minZ >= 1.0f - eps;
-            case WEST  -> maxX <= eps;
-            case EAST  -> minX >= 1.0f - eps;
+            case DOWN  -> minY >= -eps && maxY <= eps;
+            case UP    -> minY >= 1.0f - eps && maxY <= 1.0f + eps;
+            case NORTH -> minZ >= -eps && maxZ <= eps;
+            case SOUTH -> minZ >= 1.0f - eps && maxZ <= 1.0f + eps;
+            case WEST  -> minX >= -eps && maxX <= eps;
+            case EAST  -> minX >= 1.0f - eps && maxX <= 1.0f + eps;
         };
     }
 
@@ -522,17 +722,17 @@ public class DynamicArchModel extends BakedModelWrapper<BakedModel> implements I
         float maxZ = Math.max(Math.max(pzArr[0], pzArr[1]), Math.max(pzArr[2], pzArr[3]));
         float eps = 1e-4f;
         boolean fullBounds = switch (finalDir) {
-            case DOWN  -> maxY <= eps && minX <= eps && maxX >= 1.0f - eps && minZ <= eps && maxZ >= 1.0f - eps;
-            case UP    -> minY >= 1.0f - eps && minX <= eps && maxX >= 1.0f - eps && minZ <= eps && maxZ >= 1.0f - eps;
-            case NORTH -> maxZ <= eps && minX <= eps && maxX >= 1.0f - eps && minY <= eps && maxY >= 1.0f - eps;
-            case SOUTH -> minZ >= 1.0f - eps && minX <= eps && maxX >= 1.0f - eps && minY <= eps && maxY >= 1.0f - eps;
-            case WEST  -> maxX <= eps && minY <= eps && maxY >= 1.0f - eps && minZ <= eps && maxZ >= 1.0f - eps;
-            case EAST  -> minX >= 1.0f - eps && minY <= eps && maxY >= 1.0f - eps && minZ <= eps && maxZ >= 1.0f - eps;
+            case DOWN  -> minY >= -eps && maxY <= eps && minX >= -eps && minX <= eps && maxX >= 1.0f - eps && maxX <= 1.0f + eps && minZ >= -eps && minZ <= eps && maxZ >= 1.0f - eps && maxZ <= 1.0f + eps;
+            case UP    -> minY >= 1.0f - eps && maxY <= 1.0f + eps && minX >= -eps && minX <= eps && maxX >= 1.0f - eps && maxX <= 1.0f + eps && minZ >= -eps && minZ <= eps && maxZ >= 1.0f - eps && maxZ <= 1.0f + eps;
+            case NORTH -> minZ >= -eps && maxZ <= eps && minX >= -eps && minX <= eps && maxX >= 1.0f - eps && maxX <= 1.0f + eps && minY >= -eps && minY <= eps && maxY >= 1.0f - eps && maxY <= 1.0f + eps;
+            case SOUTH -> minZ >= 1.0f - eps && maxZ <= 1.0f + eps && minX >= -eps && minX <= eps && maxX >= 1.0f - eps && maxX <= 1.0f + eps && minY >= -eps && minY <= eps && maxY >= 1.0f - eps && maxY <= 1.0f + eps;
+            case WEST  -> minX >= -eps && maxX <= eps && minY >= -eps && minY <= eps && maxY >= 1.0f - eps && maxY <= 1.0f + eps && minZ >= -eps && minZ <= eps && maxZ >= 1.0f - eps && maxZ <= 1.0f + eps;
+            case EAST  -> minX >= 1.0f - eps && maxX <= 1.0f + eps && minY >= -eps && minY <= eps && maxY >= 1.0f - eps && maxY <= 1.0f + eps && minZ >= -eps && minZ <= eps && maxZ >= 1.0f - eps && maxZ <= 1.0f + eps;
         };
         if (!fullBounds) {
             return false;
         }
-        // Verify full 1x1 area via diagonal cross product so 0.5-area triangular side walls (e.g., sloped_roof)
+        // Verify full 1x1 area via diagonal cross product so 0.5-area triangular side walls (e.g., roof_tile)
         // are NEVER misclassified as full 1x1 squares (which would corrupt full-face AO corners!).
         float d1x = pxArr[2] - pxArr[0], d1y = pyArr[2] - pyArr[0], d1z = pzArr[2] - pzArr[0];
         float d2x = pxArr[3] - pxArr[1], d2y = pyArr[3] - pyArr[1], d2z = pzArr[3] - pzArr[1];
@@ -550,7 +750,9 @@ public class DynamicArchModel extends BakedModelWrapper<BakedModel> implements I
         RandomSource rand,
         BlockState mimic,
         boolean shadersActive,
-        boolean omitCurvedForBer
+        boolean omitCurvedForBer,
+        boolean isItemRender,
+        int texTransform
     ) {
         BakedModel mimicModel = Minecraft.getInstance().getBlockRenderer().getBlockModel(mimic);
         TextureAtlasSprite fallbackSprite = mimicModel.getParticleIcon(ModelData.EMPTY);
@@ -575,7 +777,7 @@ public class DynamicArchModel extends BakedModelWrapper<BakedModel> implements I
             Direction worldDir = ArchOrientation.transformDirection(attachFace, spin, localDir);
             FaceTexture target = faceCache.computeIfAbsent(worldDir, d -> resolveMimicFace(mimicModel, mimic, d, rand, fallbackSprite));
             cullOut[0] = null;
-            BakedQuad out = transformAndRemapQuad(quad, attachFace, spin, worldDir, target.sprite(), target.tintIndex(), emissive, shadersActive, omitCurvedForBer, cullOut);
+            BakedQuad out = transformAndRemapQuad(quad, attachFace, spin, worldDir, target.sprite(), target.tintIndex(), emissive, shadersActive, omitCurvedForBer, isItemRender, modelWithinUnitBounds, texTransform, cullOut);
             if (out != null) {
                 if (cullOut[0] != null) {
                     sidedMut[cullOut[0].get3DDataValue()].add(out);
@@ -640,6 +842,9 @@ public class DynamicArchModel extends BakedModelWrapper<BakedModel> implements I
         boolean emissive,
         boolean shadersActive,
         boolean omitCurvedForBer,
+        boolean isItemRender,
+        boolean modelWithinUnitBounds,
+        int texTransform,
         Direction[] cullOut
     ) {
         TextureAtlasSprite oldSprite = quad.getSprite();
@@ -657,6 +862,7 @@ public class DynamicArchModel extends BakedModelWrapper<BakedModel> implements I
         float newVSpan = newSprite.getV1() - newV0;
 
         float[] tmp = new float[3];
+        float[] uvTmp = new float[2];
         float[] pxArr = new float[4];
         float[] pyArr = new float[4];
         float[] pzArr = new float[4];
@@ -692,18 +898,19 @@ public class DynamicArchModel extends BakedModelWrapper<BakedModel> implements I
             pyArr[v] = py;
             pzArr[v] = pz;
 
-            // 2. Remap UV to mimicked block's TextureAtlasSprite
+            // 2. Remap UV to mimicked block's TextureAtlasSprite (with per-block Texture Brush rotation/flip)
             float u = Float.intBitsToFloat(vertices[offset + 4]);
             float vv = Float.intBitsToFloat(vertices[offset + 5]);
             float normU = Math.clamp((u - oldU0) / oldUSpan, 0.0f, 1.0f);
             float normV = Math.clamp((vv - oldV0) / oldVSpan, 0.0f, 1.0f);
-            vertices[offset + 4] = Float.floatToRawIntBits(newU0 + normU * newUSpan);
-            vertices[offset + 5] = Float.floatToRawIntBits(newV0 + normV * newVSpan);
+            applyTextureTransform(normU, normV, texTransform, uvTmp);
+            vertices[offset + 4] = Float.floatToRawIntBits(newU0 + uvTmp[0] * newUSpan);
+            vertices[offset + 5] = Float.floatToRawIntBits(newV0 + uvTmp[1] * newVSpan);
 
             // 2b. Normalize baked lightmap UV2 so non-emissive blocks always receive full dynamic skylight/blocklight
             vertices[offset + 6] = emissive ? 0x00F000F0 : 0;
 
-            // 3. Read & transform true outward per-vertex normal (from 45-deg smoothed OBJ vn table)
+            // 3. Read, normalize & write true outward per-vertex normal (from 45-deg smoothed OBJ vn table)
             int packed = vertices[offset + 7];
             float nx = ((byte) (packed & 0xFF)) / 127.0f;
             float ny = ((byte) ((packed >> 8) & 0xFF)) / 127.0f;
@@ -718,16 +925,16 @@ public class DynamicArchModel extends BakedModelWrapper<BakedModel> implements I
                     nx = tmp[0];
                     ny = tmp[1];
                     nz = tmp[2];
-                    int bnx = ((int) Math.round(Math.clamp(nx, -1.0f, 1.0f) * 127.0f)) & 0xFF;
-                    int bny = ((int) Math.round(Math.clamp(ny, -1.0f, 1.0f) * 127.0f)) & 0xFF;
-                    int bnz = ((int) Math.round(Math.clamp(nz, -1.0f, 1.0f) * 127.0f)) & 0xFF;
-                    vertices[offset + 7] = (packed & 0xFF000000) | (bnz << 16) | (bny << 8) | bnx;
                 }
             } else {
                 nx = worldDir.getStepX();
                 ny = worldDir.getStepY();
                 nz = worldDir.getStepZ();
             }
+            int bnx = ((int) Math.round(Math.clamp(nx, -1.0f, 1.0f) * 127.0f)) & 0xFF;
+            int bny = ((int) Math.round(Math.clamp(ny, -1.0f, 1.0f) * 127.0f)) & 0xFF;
+            int bnz = ((int) Math.round(Math.clamp(nz, -1.0f, 1.0f) * 127.0f)) & 0xFF;
+            vertices[offset + 7] = (packed & 0xFF000000) | (bnz << 16) | (bny << 8) | bnx;
 
             nxArr[v] = nx;
             nyArr[v] = ny;
@@ -748,20 +955,18 @@ public class DynamicArchModel extends BakedModelWrapper<BakedModel> implements I
             avgNz = worldDir.getStepZ();
         }
 
-        Direction finalDir = chooseLightDirection(avgNx, avgNy, avgNz);
+        Direction finalDir = isItemRender
+            ? Direction.getNearest(avgNx, avgNy, avgNz)
+            : chooseLightDirection(avgNx, avgNy, avgNz);
         boolean isFlatAxisAligned = isFlatAxisAlignedQuad(pxArr, pyArr, pzArr, nxArr, nyArr, nzArr, finalDir);
 
-        // Exact complement of ArchSmoothShaderRenderer: when Iris Shaders are active on a curved shape,
-        // skip non-flat-axis-aligned (curved) quads from the terrain chunk so BER renders them with true
-        // 32-bit GPU-interpolated smooth normals (ZERO Z-fighting, ZERO missing strips!).
+        // Exact complement of ArchSmoothShaderRenderer: skip non-flat-axis-aligned (curved) quads from terrain chunk
         if (omitCurvedForBer && !isFlatAxisAligned) {
             return null;
         }
 
-        // Full 1x1 outer boundary faces (e.g., top/side 1x1 faces of arches, slopes, roofs) are routed to their
-        // cardinal cullFace bucket so Vanilla/Sodium apply native applyAlignedFullFace smooth skylight blending
-        // identical to Vanilla Concrete & Grass, while automatically culling hidden faces against solid walls!
-        boolean onOuterBoundary = isFlatAxisAligned && isOnOuterBoundary(pxArr, pyArr, pzArr, finalDir);
+        // Full 1x1 outer boundary faces route to their cardinal cullFace bucket for Vanilla/Sodium smooth AO & culling
+        boolean onOuterBoundary = !isItemRender && isFlatAxisAligned && isOnOuterBoundary(pxArr, pyArr, pzArr, finalDir);
         if (onOuterBoundary && isFullBoundaryQuad(pxArr, pyArr, pzArr, finalDir)) {
             cullOut[0] = finalDir;
         }
@@ -775,52 +980,101 @@ public class DynamicArchModel extends BakedModelWrapper<BakedModel> implements I
             for (int v = 0; v < 4; v++) {
                 vertices[v * stride + 3] = 0xFFFFFFFF;
             }
-        } else if (isFlatAxisAligned) {
-            // Flat axis-aligned faces (BOTH outer 0/1 boundaries AND inset slab/stair treads):
-            // 100% native Vanilla/Sodium directional shade + smooth skylight & AO identical to Vanilla Concrete, Slabs & Stairs!
+        } else if (isItemRender) {
+            // UI (Sawbench, Inventory, Hotbar) & Held in Hand: ALWAYS pure white vertex colors + native Vanilla 3D item lighting!
+            // Prevents double-darkening when ItemRenderer applies GPU Lighting.setupFor3DItems() on curved/sloped normals.
             useVanillaShade = true;
-            hasAo = true;
+            hasAo = false;
+            for (int v = 0; v < 4; v++) {
+                vertices[v * stride + 3] = 0xFFFFFFFF;
+            }
+        } else if (isFlatAxisAligned) {
+            // Flat axis-aligned world faces: 100% native Vanilla/Sodium directional shade + smooth skylight & AO.
+            // Disable Sodium partial-quad AO uniformly across any overhanging shape (stair banisters, overhanging
+            // cornices, gable eaves, tall newels) so rails never split into bright/dark-gray AO patches at Y=0/1!
+            useVanillaShade = true;
+            hasAo = modelWithinUnitBounds && isWithinUnitBounds(pxArr, pyArr, pzArr);
             for (int v = 0; v < 4; v++) {
                 vertices[v * stride + 3] = 0xFFFFFFFF;
             }
         } else if (shadersActive) {
-            // Item/Ghost previews when shaders are active
+            // Ghost previews when shaders are active
             useVanillaShade = false;
             hasAo = false;
             for (int v = 0; v < 4; v++) {
                 vertices[v * stride + 3] = 0xFFFFFFFF;
             }
         } else {
-            // Item/Ghost previews when shaders are OFF: pure world-normal C1 sky-hemisphere shading
+            // Ghost previews when shaders are OFF: pure C-infinity world-normal sky-hemisphere shading
             useVanillaShade = false;
             hasAo = false;
             for (int v = 0; v < 4; v++) {
                 float nx = nxArr[v];
-                float ny = nyArr[v];
+                float ny = Math.clamp(nyArr[v], -1.0f, 1.0f);
                 float nz = nzArr[v];
                 float h2 = nx * nx + nz * nz;
                 float horiz = h2 > 1e-6f ? (nx * nx * 0.60f + nz * nz * 0.80f) / h2 : 0.70f;
-                float shade = ny >= 0.0f
-                    ? horiz + (1.0f - horiz) * (ny * (1.25f - 0.25f * ny))
-                    : horiz - (horiz - 0.50f) * (-ny);
+                float shade = horiz + 0.25f * ny + (0.75f - horiz) * ny * ny;
                 int gray = Math.clamp(Math.round(shade * 255.0f), 0, 255);
                 vertices[v * stride + 3] = 0xFF000000 | (gray << 16) | (gray << 8) | gray;
             }
         }
 
-        // CRITICAL FOR VANILLA & SODIUM SMOOTH LIGHTING ON AXIS-ALIGNED FACES:
-        // Align vertices to canonical FaceInfo.fromFacing(finalDir) AFTER writing vertex colors so position,
-        // color, UV, light, and normal rotate together in exact corner order across all 24 orientations!
-        if (!emissive && isFlatAxisAligned) {
+        // Align flat world faces to canonical FaceInfo corner order for Vanilla & Sodium smooth AO
+        if (!emissive && !isItemRender && isFlatAxisAligned) {
             alignQuadToFaceInfo(vertices, stride, pxArr, pyArr, pzArr, finalDir);
         }
 
         return new BakedQuad(vertices, tintIndex, finalDir, newSprite, useVanillaShade, hasAo);
     }
 
+    private static void applyTextureTransform(float normU, float normV, int texTransform, float[] uvOut) {
+        float tu = normU;
+        float tv = normV;
+        if (texTransform != 0) {
+            int flip = (texTransform >> 2) & 3;
+            if (flip == 1) {
+                tv = 1.0f - tv;
+            } else if (flip == 2) {
+                tu = 1.0f - tu;
+            }
+            switch (texTransform & 3) {
+                case 1 -> {
+                    float oldU = tu;
+                    tu = 1.0f - tv;
+                    tv = oldU;
+                }
+                case 2 -> {
+                    tu = 1.0f - tu;
+                    tv = 1.0f - tv;
+                }
+                case 3 -> {
+                    float oldU = tu;
+                    tu = tv;
+                    tv = 1.0f - oldU;
+                }
+                default -> {}
+            }
+        }
+        uvOut[0] = tu;
+        uvOut[1] = tv;
+    }
+
+    private static boolean isWithinUnitBounds(float[] pxArr, float[] pyArr, float[] pzArr) {
+        final float eps = 1e-4f;
+        for (int v = 0; v < 4; v++) {
+            if (pxArr[v] < -eps || pxArr[v] > 1.0f + eps
+                || pyArr[v] < -eps || pyArr[v] > 1.0f + eps
+                || pzArr[v] < -eps || pzArr[v] > 1.0f + eps) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static float snapUnit(float v) {
-        if (v <= 1e-4f) return 0.0f;
-        if (v >= 1.0f - 1e-4f) return 1.0f;
+        if (Math.abs(v) <= 2e-5f) return 0.0f;
+        if (Math.abs(v - 1.0f) <= 2e-5f) return 1.0f;
         return v;
     }
 

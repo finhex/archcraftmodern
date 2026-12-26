@@ -36,7 +36,10 @@ public class ArchBlockTagsProvider extends BlockTagsProvider {
             .addTag(Tags.Blocks.STONES)
             .add(Blocks.QUARTZ_BLOCK, Blocks.SMOOTH_QUARTZ, Blocks.SEA_LANTERN, Blocks.GLOWSTONE, Blocks.DEEPSLATE_TILES);
 
-        tag(BlockTags.MINEABLE_WITH_AXE).add(ArchShapeRegistry.ARCHITECTS_SAWBENCH.get());
+        tag(BlockTags.MINEABLE_WITH_AXE).add(
+            ArchShapeRegistry.ARCHITECTS_SAWBENCH.get(),
+            ArchShapeRegistry.ARCHITECTS_TOOL_WORKBENCH.get()
+        );
 
         var pickaxe = tag(BlockTags.MINEABLE_WITH_PICKAXE);
         var axe = tag(BlockTags.MINEABLE_WITH_AXE);

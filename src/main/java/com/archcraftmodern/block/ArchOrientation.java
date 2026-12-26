@@ -79,6 +79,12 @@ public final class ArchOrientation {
         return Direction.getNearest(v[0], v[1], v[2]);
     }
 
+    public static Direction inverseTransformDirection(Direction attachFace, int spin, Direction worldDir) {
+        float[] v = new float[3];
+        inverseTransformVector(attachFace, spin, worldDir.getStepX(), worldDir.getStepY(), worldDir.getStepZ(), v);
+        return Direction.getNearest(v[0], v[1], v[2]);
+    }
+
     /**
      * Finds the unique spin in [0..3] on attachFace that aligns local NORTH (-Z, the shape's front)
      * with desiredFront (which must be perpendicular to attachFace).
@@ -90,6 +96,67 @@ public final class ArchOrientation {
             }
         }
         return 0;
+    }
+
+    public record Orientation(Direction attachFace, int spin) {}
+
+    /**
+     * Exact SO(3, Z) octahedral group rotation: rotates any orientation (attachFace, spin)
+     * by steps * 90 deg right-handedly around the given world axis direction.
+     * Guarantees that pressing [R] spins a block cleanly IN THE PLANE of the clicked Ceiling,
+     * Floor, or Wall without ever popping it off the surface!
+     */
+    public static Orientation rotateAroundAxis(Direction attachFace, int spin, Direction axis, int steps) {
+        int s = steps & 3;
+        if (s == 0) {
+            return new Orientation(attachFace, spin & 3);
+        }
+        Direction worldDown = transformDirection(attachFace, spin, Direction.DOWN);
+        Direction worldNorth = transformDirection(attachFace, spin, Direction.NORTH);
+        int dx = worldDown.getStepX(), dy = worldDown.getStepY(), dz = worldDown.getStepZ();
+        int nx = worldNorth.getStepX(), ny = worldNorth.getStepY(), nz = worldNorth.getStepZ();
+        for (int i = 0; i < s; i++) {
+            int ndx, ndy, ndz, nnx, nny, nnz;
+            switch (axis) {
+                case UP -> {
+                    ndx = dz;  ndy = dy;  ndz = -dx;
+                    nnx = nz;  nny = ny;  nnz = -nx;
+                }
+                case DOWN -> {
+                    ndx = -dz; ndy = dy;  ndz = dx;
+                    nnx = -nz; nny = ny;  nnz = nx;
+                }
+                case EAST -> {
+                    ndx = dx;  ndy = -dz; ndz = dy;
+                    nnx = nx;  nny = -nz; nnz = ny;
+                }
+                case WEST -> {
+                    ndx = dx;  ndy = dz;  ndz = -dy;
+                    nnx = nx;  nny = nz;  nnz = -ny;
+                }
+                case SOUTH -> {
+                    ndx = -dy; ndy = dx;  ndz = dz;
+                    nnx = -ny; nny = nx;  nnz = nz;
+                }
+                default -> { // NORTH
+                    ndx = dy;  ndy = -dx; ndz = dz;
+                    nnx = ny;  nny = -nx; nnz = nz;
+                }
+            }
+            dx = ndx; dy = ndy; dz = ndz;
+            nx = nnx; ny = nny; nz = nnz;
+        }
+        Direction targetDown = Direction.getNearest(dx, dy, dz);
+        Direction targetNorth = Direction.getNearest(nx, ny, nz);
+        for (Direction f : Direction.values()) {
+            if (transformDirection(f, 0, Direction.DOWN) != targetDown) continue;
+            for (int sp = 0; sp < 4; sp++) {
+                if (transformDirection(f, sp, Direction.NORTH) == targetNorth) {
+                    return new Orientation(f, sp);
+                }
+            }
+        }
+        return new Orientation(attachFace, spin & 3);
     }
 
     private static void transformPointDouble(Direction attachFace, int spin, double x, double y, double z, double[] out) {

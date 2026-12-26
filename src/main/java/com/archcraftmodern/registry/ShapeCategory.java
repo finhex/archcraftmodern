@@ -7,9 +7,9 @@ public enum ShapeCategory {
     CLASSICAL("classical", "Classical"),
     SMOOTH_ARCHES("arches", "Arches"),
     RAILINGS("railings", "Railings"),
-    OTHER("other", "Slopes & Stairs"),
-    GLOW("glow", "Glow (Emissive)"),
-    DETAIL("detail", "Detail Microblocks"),
+    OTHER("other", "Other"),
+    GLOW("glow", "Glow"),
+    DETAIL("detail", "Detail"),
     MODERN_TRIM("modern_trim", "Modern Trim (v1.1)"),
     CUSTOM("custom", "Custom Models");
 

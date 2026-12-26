@@ -17,10 +17,14 @@ public class ArchBlockStateProvider extends BlockStateProvider {
 
     @Override
     protected void registerStatesAndModels() {
-        // 1. Architect's Sawbench horizontal rotations + matching BlockItem model
+        // 1. Architect's Sawbench & Tool Workbench horizontal rotations + matching BlockItem models
         ModelFile sawbenchModel = models().getExistingFile(modLoc("block/architects_sawbench"));
         horizontalBlock(ArchShapeRegistry.ARCHITECTS_SAWBENCH.get(), sawbenchModel);
         simpleBlockItem(ArchShapeRegistry.ARCHITECTS_SAWBENCH.get(), sawbenchModel);
+
+        ModelFile toolWorkbenchModel = models().getExistingFile(modLoc("block/architects_tool_workbench"));
+        horizontalBlock(ArchShapeRegistry.ARCHITECTS_TOOL_WORKBENCH.get(), toolWorkbenchModel);
+        simpleBlockItem(ArchShapeRegistry.ARCHITECTS_TOOL_WORKBENCH.get(), toolWorkbenchModel);
 
         // 2. Loop over every shape in ArchShapeRegistry automatically (single compact blockstate;
         //    DynamicArchModel applies exact 24-orientation ArchOrientation transforms matching VoxelShape 1:1!)

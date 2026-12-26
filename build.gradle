@@ -33,6 +33,7 @@ repositories {
     }
     maven { name = 'Jared / JEI'; url = 'https://maven.blamejared.com/' }
     maven { name = 'ModMaven'; url = 'https://modmaven.dev' }
+    maven { name = 'Sinytra'; url = 'https://maven.sinytra.org/' }
 }
 
 base {
@@ -113,8 +114,15 @@ dependencies {
         // 5. WorldEdit (NeoForge 1.21.1) — //copy, //paste, //rotate, //flip verification
         localRuntime "maven.modrinth:worldedit:${worldedit_version}"
 
-        // 6. Building Gadgets 2 & Axiom — Drop compatible 1.21.1 NeoForge jars into run/mods/
-        //    to test Copy-Paste & Blueprints inside ./gradlew runClient.
+        // 6. Building Gadgets 2 (NeoForge 1.21.1) — Copy-Paste, Cut-Paste, Building & Exchanging Gadgets
+        localRuntime "curse.maven:building-gadgets-298187:${buildinggadgets2_file_id}"
+
+        // 7. Optional Axiom testing bridge (Fabric-only mod; no native NeoForge 1.21.1 build exists).
+        //    Flip enable_axiom_connector=true in gradle.properties and drop the Axiom Fabric 1.21.1 jar into run/mods/.
+        if (project.findProperty('enable_axiom_connector')?.toString()?.toBoolean()) {
+            localRuntime "org.sinytra:connector:${sinytra_connector_version}"
+            localRuntime "org.sinytra.forgified-fabric-api:forgified-fabric-api:${forgified_fabric_api_version}"
+        }
     }
 }
 

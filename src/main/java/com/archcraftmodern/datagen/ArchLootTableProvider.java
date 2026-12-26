@@ -37,6 +37,7 @@ public class ArchLootTableProvider extends LootTableProvider {
         @Override
         protected void generate() {
             dropSelf(ArchShapeRegistry.ARCHITECTS_SAWBENCH.get());
+            dropSelf(ArchShapeRegistry.ARCHITECTS_TOOL_WORKBENCH.get());
 
             for (var entry : ArchShapeRegistry.all()) {
                 Block block = entry.block().get();
@@ -46,7 +47,8 @@ public class ArchLootTableProvider extends LootTableProvider {
                         .add(LootItem.lootTableItem(block)
                             .apply(CopyComponentsFunction.copyComponents(CopyComponentsFunction.Source.BLOCK_ENTITY)
                                 .include(ArchDataComponents.MIMIC_STATE.get())
-                                .include(ArchDataComponents.SECONDARY_MIMIC_STATE.get()))))
+                                .include(ArchDataComponents.SECONDARY_MIMIC_STATE.get())
+                                .include(ArchDataComponents.BLOCK_SETTINGS.get()))))
                 ));
             }
         }
@@ -55,6 +57,7 @@ public class ArchLootTableProvider extends LootTableProvider {
         protected Iterable<Block> getKnownBlocks() {
             List<Block> list = new ArrayList<>();
             list.add(ArchShapeRegistry.ARCHITECTS_SAWBENCH.get());
+            list.add(ArchShapeRegistry.ARCHITECTS_TOOL_WORKBENCH.get());
             ArchShapeRegistry.all().forEach(s -> list.add(s.block().get()));
             return list;
         }

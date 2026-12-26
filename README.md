@@ -24,11 +24,11 @@ Modern Minecraft 1.21.1 (NeoForge • Java 21 • ModDevGradle) architectural ge
 
 ## In-Game Verification Checklist
 
-- [ ] **Iris Shaders & Sodium:** Enable Complementary / BSL / IterationT shaderpacks. Place `curved_glass_corner` with Glass — verify translucent reflections/refraction, smooth normals on `fluted_pillar` & `arch_wide`, and LabPBR `_n`/`_s` specular highlights.
+- [ ] **Iris Shaders & Sodium:** Enable Complementary / BSL / IterationT shaderpacks. Place `round_outer_corner` with Glass — verify translucent reflections/refraction, smooth normals on `round_pillar` & `arch_diameter_3_part_a`, and LabPBR `_n`/`_s` specular highlights.
 - [ ] **Jade HUD:** Look at any placed architectural block and verify Shape Name, Mimicked Material, Orientation Axis, and Waterlogged state appear cleanly.
 - [ ] **JEI Recipes:** Press `U` on White Concrete or `R` on any architectural shape to view the Architect's Sawbench category.
 - [ ] **WorldEdit:** Select an archway with `//pos1` / `//pos2`, run `//copy`, `//rotate 90`, `//flip`, and `//paste` — verify both orientation and mimicked material persist.
-- [ ] **Building Gadgets 2 & Axiom:** Copy-paste architectural structures using the Copy-Paste Gadget or Axiom Blueprints (drop Axiom jar into `run/mods/` if testing via Sinytra Connector) and verify Data Components transfer intact.
-- [ ] **In-Game Debug Inspector:** Run `/archhud` to toggle the live placement/collision/lighting HUD + 3D face wedge lines, `/archdebug showcase` to spawn a gallery of all 129 shapes beside vanilla comparison blocks, and `/archdebug audit` to verify every shape's registered collision boxes.
+- [ ] **Building Gadgets 2 (Pre-installed in `runClient`):** Copy-paste architectural structures with the Copy-Paste / Cut-Paste / Exchanging Gadgets and verify shape orientation, mimicked material, and texture transforms persist immediately.
+- [ ] **Axiom (Optional Experimental Bridge):** Axiom is Fabric-only (no native NeoForge 1.21.1 build exists). To test it on NeoForge, set `enable_axiom_connector=true` in `gradle.properties` and drop the Axiom Fabric 1.21.1 jar into `run/mods/` (note: Sinytra Connector + Axiom may conflict with Sodium/Iris).
+- [ ] **Survival Placement Mode:** Run `/archmode [auto|hand]` to toggle between Auto-Snap and Hand placement modes. All 129 shapes match the exact RE-Architecture-Craft 26.4 catalog.
 - [ ] **Memory Safety:** Place 1,000+ shapes and reload resource packs (`F3 + T`) — verify `ArchQuadCache` evicts cleanly with zero RAM growth and zero ticking BlockEntity overhead.
-# archcraftmodern

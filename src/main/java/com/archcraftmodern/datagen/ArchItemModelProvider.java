@@ -15,5 +15,7 @@ public class ArchItemModelProvider extends ItemModelProvider {
     protected void registerModels() {
         // BlockItem models for the Sawbench and all 129 shapes are emitted directly by ArchBlockStateProvider.
         basicItem(ArchShapeRegistry.ARCHITECTS_WRENCH.get());
+        basicItem(ArchShapeRegistry.ARCHITECTS_BRUSH.get());
+        basicItem(ArchShapeRegistry.ARCHITECTS_COPIER.get());
     }
 }
