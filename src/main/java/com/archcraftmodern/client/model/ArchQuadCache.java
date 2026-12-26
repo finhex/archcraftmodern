@@ -55,6 +55,8 @@ public final class ArchQuadCache {
         float[] faceNormals,
         int[] tintIndices,
         Direction[] faceDirs,
+        byte[] cullDirIndices,
+        int symmetricFaceMask,
         boolean emissive,
         CurvedRenderKind renderKind,
         int seamQuadCount,
@@ -64,7 +66,7 @@ public final class ArchQuadCache {
         int[] seamTintIndices
     ) {
         public static final CurvedShaderMesh EMPTY = new CurvedShaderMesh(
-            0, new float[0], new float[0], new int[0], new Direction[0], false, CurvedRenderKind.SOLID,
+            0, new float[0], new float[0], new int[0], new Direction[0], new byte[0], 0, false, CurvedRenderKind.SOLID,
             0, new byte[0], new float[0], new float[0], new int[0]
         );
     }

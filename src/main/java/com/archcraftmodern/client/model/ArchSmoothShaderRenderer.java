@@ -174,19 +174,18 @@ public class ArchSmoothShaderRenderer implements BlockEntityRenderer<ArchBlockEn
         float expY = mat.m01() * (float) baseX + mat.m11() * (float) baseY + mat.m21() * (float) baseZ;
         float expZ = mat.m02() * (float) baseX + mat.m12() * (float) baseY + mat.m22() * (float) baseZ;
         boolean useExactWorldCoords =
-            Math.abs(mat.m30() - expX) < 0.01f
-            && Math.abs(mat.m31() - expY) < 0.01f
-            && Math.abs(mat.m32() - expZ) < 0.01f;
+            Math.abs(mat.m30() - expX) < 5e-4f
+            && Math.abs(mat.m31() - expY) < 5e-4f
+            && Math.abs(mat.m32() - expZ) < 5e-4f;
         boolean isIdentityRot = useExactWorldCoords
             && Math.abs(mat.m00() - 1.0f) < 1e-5f && Math.abs(mat.m11() - 1.0f) < 1e-5f && Math.abs(mat.m22() - 1.0f) < 1e-5f
             && Math.abs(mat.m01()) < 1e-5f && Math.abs(mat.m02()) < 1e-5f
             && Math.abs(mat.m10()) < 1e-5f && Math.abs(mat.m12()) < 1e-5f
             && Math.abs(mat.m20()) < 1e-5f && Math.abs(mat.m21()) < 1e-5f;
         boolean emissive = mesh.emissive() || mimic.getLightEmission(level, pos) >= 15;
-        int lightUvOffset = (!shadersActive && ArchIrisCompat.isSodiumLoaded()) ? 8 : 0;
-        int fullBrightPacked = shadersActive
-            ? LightTexture.FULL_BRIGHT
-            : ((240 + lightUvOffset) | ((240 + lightUvOffset) << 16));
+        // Vanilla 1.21.1 and Sodium 0.6.x both sample lightmap UV2 directly in [0..240] (no +8 offset).
+        int lightUvOffset = 0;
+        int fullBrightPacked = LightTexture.FULL_BRIGHT;
         float shadeUp = level.getShade(Direction.UP, true);
         float shadeDown = level.getShade(Direction.DOWN, true);
         float shadeNS = level.getShade(Direction.NORTH, true);
@@ -197,13 +196,11 @@ public class ArchSmoothShaderRenderer implements BlockEntityRenderer<ArchBlockEn
         boolean[] solidGrid = null;
         float baseSkyF = 0.0f;
         float baseBlkF = 0.0f;
-        float maxSky = 0.0f;
         if (!emissive) {
             int baseSky = level.getBrightness(LightLayer.SKY, pos);
             int baseBlk = level.getBrightness(LightLayer.BLOCK, pos);
             baseSkyF = baseSky;
             baseBlkF = baseBlk;
-            maxSky = baseSky;
             skyGrid = new float[27];
             blkGrid = new float[27];
             solidGrid = new boolean[27];
@@ -221,83 +218,77 @@ public class ArchSmoothShaderRenderer implements BlockEntityRenderer<ArchBlockEn
                         skyGrid[idx] = s;
                         blkGrid[idx] = bl;
                         solidGrid[idx] = opaqueDark;
-                        if (!opaqueDark && s > maxSky) {
-                            maxSky = s;
-                        }
                         idx++;
                     }
                 }
             }
         }
 
-        // Celestial light direction (only used when an Iris shaderpack is active for real-time de-banding)
-        float sx = 0.0f, sy = 1.0f, sz = 0.0f, sunWeight = 0.0f;
-        if (shadersActive && !emissive) {
-            float sunAngle = level.getTimeOfDay(partialTick) * (float) (Math.PI * 2.0);
-            sx = -(float) Math.sin(sunAngle);
-            float syRaw = (float) Math.cos(sunAngle);
-            sy = syRaw * 0.819152f;
-            sz = syRaw * 0.573576f;
-            boolean night = sy < 0.0f;
-            if (night) {
-                sx = -sx;
-                sy = -sy;
-                sz = -sz;
+        // Build 6-direction neighbor occlusion masks once:
+        // - solidMask: full solid cubes (isSolidRender) OR identical adjacent ArchBlocks along symmetric extrusion axes
+        //   completely occlude internal flat boundary faces -> zero Z-fighting and zero sunlit internal Z-cap poke-through!
+        // - opaqueMask: full solid cubes + opaque ArchBlocks enable recessed tangent seam-seal ribbons across adjacent blocks!
+        int solidMask = 0;
+        int opaqueMask = 0;
+        int symMask = mesh.symmetricFaceMask();
+        boolean thisSolid = mesh.renderKind() == ArchQuadCache.CurvedRenderKind.SOLID;
+        BlockPos.MutableBlockPos npos = new BlockPos.MutableBlockPos();
+        for (Direction d : Direction.values()) {
+            int bit = 1 << d.get3DDataValue();
+            npos.setWithOffset(pos, d);
+            BlockState ns = level.getBlockState(npos);
+            boolean solidNeighbor = ns.isSolidRender(level, npos);
+            if (solidNeighbor) {
+                solidMask |= bit;
+                opaqueMask |= bit;
+            } else if (ns.getBlock() instanceof ArchBlock) {
+                boolean opaqueArch = true;
+                BlockState neighborMimic = null;
+                if (level.getBlockEntity(npos) instanceof ArchBlockEntity nbe) {
+                    neighborMimic = nbe.getMimicState();
+                    opaqueArch = neighborMimic.canOcclude();
+                }
+                if (opaqueArch) {
+                    opaqueMask |= bit;
+                }
+                if ((symMask & bit) != 0
+                    && ns.getBlock() == state.getBlock()
+                    && ns.getValue(ArchBlock.FACING) == attachFace
+                    && ns.getValue(ArchBlock.SPIN) == spin
+                    && (thisSolid ? opaqueArch : mimic.equals(neighborMimic))) {
+                    solidMask |= bit;
+                }
             }
-            float skyExposure = maxSky / 15.0f;
-            float horizonFade = Math.clamp(sy * 3.5f, 0.0f, 1.0f);
-            sunWeight = (night ? 0.28f : 0.62f) * skyExposure * horizonFade;
         }
 
         emitMeshQuads(
-            mesh.quadCount(), mesh.vertexData(), mesh.faceNormals(), mesh.tintIndices(), null, 0,
+            mesh.quadCount(), mesh.vertexData(), mesh.tintIndices(),
+            mesh.cullDirIndices(), solidMask, null, 0,
             mc, level, pos, mimic, consumer, pose, mat, cam,
             useExactWorldCoords, isIdentityRot, shadersActive, emissive, lightUvOffset, fullBrightPacked,
             shadeUp, shadeDown, shadeNS, shadeEW,
-            skyGrid, blkGrid, solidGrid, baseSkyF, baseBlkF,
-            sx, sy, sz, sunWeight
+            skyGrid, blkGrid, solidGrid, baseSkyF, baseBlkF
         );
 
-        // Emit recessed tangent seam-seal ribbons ONLY on boundary faces that directly touch an opaque neighbor
-        // (another opaque ArchBlock or full solid block like Concrete/Stone — never into Air, Water, or Glass!).
         int seamCount = mesh.seamQuadCount();
-        if (seamCount > 0) {
-            int neighborMask = 0;
-            BlockPos.MutableBlockPos npos = new BlockPos.MutableBlockPos();
-            for (Direction d : Direction.values()) {
-                npos.setWithOffset(pos, d);
-                BlockState ns = level.getBlockState(npos);
-                boolean opaqueNeighbor = ns.isSolidRender(level, npos);
-                if (!opaqueNeighbor && ns.getBlock() instanceof ArchBlock) {
-                    if (level.getBlockEntity(npos) instanceof ArchBlockEntity nbe) {
-                        opaqueNeighbor = nbe.getMimicState().canOcclude();
-                    } else {
-                        opaqueNeighbor = true;
-                    }
-                }
-                if (opaqueNeighbor) {
-                    neighborMask |= (1 << d.get3DDataValue());
-                }
-            }
-            if (neighborMask != 0) {
-                emitMeshQuads(
-                    seamCount, mesh.seamVertexData(), mesh.seamFaceNormals(), mesh.seamTintIndices(),
-                    mesh.seamDirIndices(), neighborMask,
-                    mc, level, pos, mimic, consumer, pose, mat, cam,
-                    useExactWorldCoords, isIdentityRot, shadersActive, emissive, lightUvOffset, fullBrightPacked,
-                    shadeUp, shadeDown, shadeNS, shadeEW,
-                    skyGrid, blkGrid, solidGrid, baseSkyF, baseBlkF,
-                    sx, sy, sz, sunWeight
-                );
-            }
+        if (seamCount > 0 && opaqueMask != 0) {
+            emitMeshQuads(
+                seamCount, mesh.seamVertexData(), mesh.seamTintIndices(),
+                null, 0, mesh.seamDirIndices(), opaqueMask,
+                mc, level, pos, mimic, consumer, pose, mat, cam,
+                useExactWorldCoords, isIdentityRot, shadersActive, emissive, lightUvOffset, fullBrightPacked,
+                shadeUp, shadeDown, shadeNS, shadeEW,
+                skyGrid, blkGrid, solidGrid, baseSkyF, baseBlkF
+            );
         }
     }
 
     private static void emitMeshQuads(
         int quadCount,
         float[] data,
-        float[] fNormals,
         int[] tints,
+        byte[] cullDirs,
+        int solidMask,
         byte[] dirFilter,
         int dirMask,
         Minecraft mc,
@@ -322,18 +313,23 @@ public class ArchSmoothShaderRenderer implements BlockEntityRenderer<ArchBlockEn
         float[] blkGrid,
         boolean[] solidGrid,
         float baseSkyF,
-        float baseBlkF,
-        float sx,
-        float sy,
-        float sz,
-        float sunWeight
+        float baseBlkF
     ) {
         int lastTintIdx = Integer.MIN_VALUE;
         float r = 1.0f;
         float g = 1.0f;
         float b = 1.0f;
+        boolean smoothAo = !emissive && cullDirs != null && Boolean.TRUE.equals(mc.options.ambientOcclusion().get());
+        float[][] faceAoCache = (cullDirs != null && !emissive) ? new float[6][] : null;
+        float[][] faceSkyCache = (cullDirs != null && !emissive) ? new float[6][] : null;
+        float[][] faceBlkCache = (cullDirs != null && !emissive) ? new float[6][] : null;
+        BlockPos.MutableBlockPos aoPos = (cullDirs != null && !emissive) ? new BlockPos.MutableBlockPos() : null;
 
         for (int q = 0; q < quadCount; q++) {
+            int cd = cullDirs != null ? cullDirs[q] : -1;
+            if (cd >= 0 && (solidMask & (1 << cd)) != 0) {
+                continue;
+            }
             if (dirFilter != null && (dirMask & (1 << dirFilter[q])) == 0) {
                 continue;
             }
@@ -358,10 +354,29 @@ public class ArchSmoothShaderRenderer implements BlockEntityRenderer<ArchBlockEn
                 }
             }
 
-            float lFlat = 1.0f;
-            if (shadersActive && !emissive) {
-                int fnBase = q * 3;
-                lFlat = evalShaderDiffuse(fNormals[fnBase], fNormals[fnBase + 1], fNormals[fnBase + 2], sx, sy, sz, sunWeight);
+            // Lazy exact Vanilla/Sodium 4-corner Smooth Lighting AO + light blend for flat outer boundary faces
+            float[] fAo = null;
+            float[] fSky = null;
+            float[] fBlk = null;
+            Direction flatFace = null;
+            float flatDirShade = 1.0f;
+            if (cd >= 0 && faceAoCache != null) {
+                flatFace = Direction.from3DDataValue(cd);
+                if (faceAoCache[cd] == null) {
+                    faceAoCache[cd] = new float[4];
+                    faceSkyCache[cd] = new float[4];
+                    faceBlkCache[cd] = new float[4];
+                    computeFaceSmoothAo(level, pos, flatFace, smoothAo, aoPos, faceAoCache[cd], faceSkyCache[cd], faceBlkCache[cd]);
+                }
+                fAo = faceAoCache[cd];
+                fSky = faceSkyCache[cd];
+                fBlk = faceBlkCache[cd];
+                flatDirShade = switch (flatFace) {
+                    case UP -> shadeUp;
+                    case DOWN -> shadeDown;
+                    case NORTH, SOUTH -> shadeNS;
+                    case EAST, WEST -> shadeEW;
+                };
             }
 
             int qBase = q * 32;
@@ -377,6 +392,34 @@ public class ArchSmoothShaderRenderer implements BlockEntityRenderer<ArchBlockEn
                 float shadeFactor = 1.0f;
                 if (emissive) {
                     light = fullBrightPacked;
+                } else if (fAo != null) {
+                    // Exact bilinear Vanilla/Sodium Smooth Lighting AO & blended skylight/blocklight on flat outer faces
+                    float u;
+                    float vv;
+                    Direction.Axis axis = flatFace.getAxis();
+                    if (axis == Direction.Axis.X) {
+                        u = Math.clamp(py, 0.0f, 1.0f);
+                        vv = Math.clamp(pz, 0.0f, 1.0f);
+                    } else if (axis == Direction.Axis.Y) {
+                        u = Math.clamp(px, 0.0f, 1.0f);
+                        vv = Math.clamp(pz, 0.0f, 1.0f);
+                    } else {
+                        u = Math.clamp(px, 0.0f, 1.0f);
+                        vv = Math.clamp(py, 0.0f, 1.0f);
+                    }
+                    float u0 = 1.0f - u;
+                    float v0 = 1.0f - vv;
+                    float w00 = u0 * v0;
+                    float w10 = u * v0;
+                    float w01 = u0 * vv;
+                    float w11 = u * vv;
+                    float ao = w00 * fAo[0] + w10 * fAo[1] + w01 * fAo[2] + w11 * fAo[3];
+                    float s = w00 * fSky[0] + w10 * fSky[1] + w01 * fSky[2] + w11 * fSky[3];
+                    float bl = w00 * fBlk[0] + w10 * fBlk[1] + w01 * fBlk[2] + w11 * fBlk[3];
+                    int blockUv = Math.clamp(Math.round(bl * 16.0f) + lightUvOffset, lightUvOffset, 240 + lightUvOffset);
+                    int skyUv = Math.clamp(Math.round(s * 16.0f) + lightUvOffset, lightUvOffset, 240 + lightUvOffset);
+                    light = blockUv | (skyUv << 16);
+                    shadeFactor = shadersActive ? ao : (flatDirShade * ao);
                 } else {
                     // True 3D trilinear 240-step skylight & blocklight interpolation across the 3x3x3 neighborhood
                     // at (px + 0.25*nx, py + 0.25*ny, pz + 0.25*nz): bit-for-bit continuous across EVERY block seam
@@ -419,9 +462,10 @@ public class ArchSmoothShaderRenderer implements BlockEntityRenderer<ArchBlockEn
                     light = blockUv | (skyUv << 16);
 
                     if (shadersActive) {
-                        // Real-time smooth-vs-flat de-banding ratio via GPU-interpolated vaColor (headroom 0.95 prevents clipping)
-                        float lVert = evalShaderDiffuse(nx, ny, nz, sx, sy, sz, sunWeight);
-                        shadeFactor = Math.clamp(0.95f * (lVert / Math.max(0.25f, lFlat)), 0.78f, 1.0f);
+                        // Under Iris Shaders (gbuffers_block), emit pure neutral vaColor (1.0) so the shaderpack
+                        // evaluates real-time PBR sun/sky/shadow lighting smoothly from GPU-interpolated analytical
+                        // per-vertex vaNormal — zero horizontal discontinuity lines and exact 1:1 terrain brightness!
+                        shadeFactor = 1.0f;
                     } else {
                         // True C-infinity world-normal sky-hemisphere directional shade matching Vanilla/Sodium on all 6 axes
                         // (UP=1.0, N/S=0.8, E/W=0.6, DOWN=0.5) with continuous value AND continuous slope across ny=0 seams!
@@ -470,10 +514,114 @@ public class ArchSmoothShaderRenderer implements BlockEntityRenderer<ArchBlockEn
         }
     }
 
-    private static float evalShaderDiffuse(float nx, float ny, float nz, float sx, float sy, float sz, float sunWeight) {
-        float skyHemi = 0.56f + 0.14f * ny;
-        float ndotl = Math.max(0.0f, nx * sx + ny * sy + nz * sz);
-        return skyHemi + sunWeight * ndotl;
+    /**
+     * Computes exact Vanilla/Sodium 4-corner Smooth Lighting AO & blended skylight/blocklight on a cardinal outer
+     * boundary face (matching ModelBlockRenderer.AmbientOcclusionFace 1:1 against adjacent Vanilla blocks).
+     */
+    private static void computeFaceSmoothAo(
+        Level level,
+        BlockPos pos,
+        Direction face,
+        boolean smoothAo,
+        BlockPos.MutableBlockPos mpos,
+        float[] outAo,
+        float[] outSky,
+        float[] outBlk
+    ) {
+        int bx = pos.getX() + face.getStepX();
+        int by = pos.getY() + face.getStepY();
+        int bz = pos.getZ() + face.getStepZ();
+        mpos.set(bx, by, bz);
+        BlockState cState = level.getBlockState(mpos);
+        float cAo = cState.getShadeBrightness(level, mpos);
+        int cSky = level.getBrightness(LightLayer.SKY, mpos);
+        int cBlk = level.getBrightness(LightLayer.BLOCK, mpos);
+
+        if (!smoothAo) {
+            for (int i = 0; i < 4; i++) {
+                outAo[i] = 1.0f;
+                outSky[i] = cSky;
+                outBlk[i] = cBlk;
+            }
+            return;
+        }
+
+        int uX = 0, uY = 0, uZ = 0;
+        int vX = 0, vY = 0, vZ = 0;
+        Direction.Axis axis = face.getAxis();
+        if (axis == Direction.Axis.X) {
+            uY = 1;
+            vZ = 1;
+        } else if (axis == Direction.Axis.Y) {
+            uX = 1;
+            vZ = 1;
+        } else {
+            uX = 1;
+            vY = 1;
+        }
+
+        float[] uAo = new float[2];
+        int[] uSky = new int[2];
+        int[] uBlk = new int[2];
+        boolean[] uOpen = new boolean[2];
+        for (int i = 0; i < 2; i++) {
+            int s = i == 0 ? -1 : 1;
+            mpos.set(bx + s * uX, by + s * uY, bz + s * uZ);
+            BlockState es = level.getBlockState(mpos);
+            uAo[i] = es.getShadeBrightness(level, mpos);
+            uSky[i] = level.getBrightness(LightLayer.SKY, mpos);
+            uBlk[i] = level.getBrightness(LightLayer.BLOCK, mpos);
+            uOpen[i] = !es.isViewBlocking(level, mpos) && es.getLightBlock(level, mpos) == 0;
+        }
+
+        float[] vAo = new float[2];
+        int[] vSky = new int[2];
+        int[] vBlk = new int[2];
+        boolean[] vOpen = new boolean[2];
+        for (int i = 0; i < 2; i++) {
+            int s = i == 0 ? -1 : 1;
+            mpos.set(bx + s * vX, by + s * vY, bz + s * vZ);
+            BlockState es = level.getBlockState(mpos);
+            vAo[i] = es.getShadeBrightness(level, mpos);
+            vSky[i] = level.getBrightness(LightLayer.SKY, mpos);
+            vBlk[i] = level.getBrightness(LightLayer.BLOCK, mpos);
+            vOpen[i] = !es.isViewBlocking(level, mpos) && es.getLightBlock(level, mpos) == 0;
+        }
+
+        for (int ci = 0; ci < 4; ci++) {
+            int iu = ci & 1;
+            int iv = ci >> 1;
+            int su = iu == 0 ? -1 : 1;
+            int sv = iv == 0 ? -1 : 1;
+            float ao1 = uAo[iu];
+            int sky1 = uSky[iu];
+            int blk1 = uBlk[iu];
+            float ao2 = vAo[iv];
+            int sky2 = vSky[iv];
+            int blk2 = vBlk[iv];
+
+            float ao3;
+            int sky3;
+            int blk3;
+            if (!uOpen[iu] && !vOpen[iv]) {
+                ao3 = ao1;
+                sky3 = sky1;
+                blk3 = blk1;
+            } else {
+                mpos.set(bx + su * uX + sv * vX, by + su * uY + sv * vY, bz + su * uZ + sv * vZ);
+                BlockState cs = level.getBlockState(mpos);
+                ao3 = cs.getShadeBrightness(level, mpos);
+                sky3 = level.getBrightness(LightLayer.SKY, mpos);
+                blk3 = level.getBrightness(LightLayer.BLOCK, mpos);
+            }
+
+            outAo[ci] = (cAo + ao1 + ao2 + ao3) * 0.25f;
+            boolean z1 = (sky1 == 0 && blk1 == 0);
+            boolean z2 = (sky2 == 0 && blk2 == 0);
+            boolean z3 = (sky3 == 0 && blk3 == 0);
+            outSky[ci] = ((z1 ? cSky : sky1) + (z2 ? cSky : sky2) + (z3 ? cSky : sky3) + cSky) * 0.25f;
+            outBlk[ci] = ((z1 ? cBlk : blk1) + (z2 ? cBlk : blk2) + (z3 ? cBlk : blk3) + cBlk) * 0.25f;
+        }
     }
 
     /**
