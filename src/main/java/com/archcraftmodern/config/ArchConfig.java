@@ -47,7 +47,7 @@ public final class ArchConfig {
             .defineEnum("placementMode", PlacementMode.AUTO);
 
         SHOW_PLACEMENT_STATUS = builder
-            .comment("Show the Block/Wrench/Brush HUD above the hotbar (default: false; toggle with /archhud on|off).")
+            .comment("Show the Block/Wrench/Brush/Copier HUD above the hotbar (default: false; toggle with /archhud on|off).")
             .define("showPlacementStatus", false);
 
         SHOW_REAL_COLLISION_OUTLINE = builder

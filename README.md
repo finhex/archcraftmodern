@@ -28,7 +28,9 @@ Modern Minecraft 1.21.1 (**NeoForge • Java 21 • ModDevGradle**) architectura
 - **Keybinds & Commands:**
   - `R` / `Shift + R` — Rotate placement or Brush texture / Reset
   - `G` / `Shift + G` — Cycle attach face or Brush flip / Reset
+  - `X` — Reset active tool settings or clear Copier data
   - `Shift + V` — Open Architect's Copier Block Slot & Copied Block Info GUI
+  - `/archhud [on|off]` — Toggle the hotbar HUD overlay for ArchBlocks, Wrench, Brush, and Copier (**OFF by default**, saved to client config; run `/archhud` to toggle or `/archhud on` / `/archhud off`)
   - `/archmode [auto|hand]` — Toggle between smart Auto-Snap and manual Hand placement modes
 
 ---

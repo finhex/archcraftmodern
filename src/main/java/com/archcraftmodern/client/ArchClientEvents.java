@@ -686,9 +686,9 @@ public final class ArchClientEvents {
 
         /**
          * Clean survival-safe client command /archhud:
-         * - /archhud       : Toggle the Block/Wrench/Brush placement HUD ON/OFF (OFF by default; saved to config)
-         * - /archhud on    : Show the placement HUD and save to config
-         * - /archhud off   : Hide the placement HUD and save to config
+         * - /archhud       : Toggle the Block/Wrench/Brush/Copier HUD ON/OFF (OFF by default; saved to config)
+         * - /archhud on    : Show the placement & tool HUD and save to config
+         * - /archhud off   : Hide the placement & tool HUD and save to config
          */
         @SubscribeEvent
         public static void onRegisterClientCommands(RegisterClientCommandsEvent event) {
@@ -921,16 +921,16 @@ public final class ArchClientEvents {
         }
 
         /**
-         * Renders the Copier Info HUD whenever holding Architect's Copier,
-         * and the optional compact [G]/[R] HUD for ArchBlocks, Wrench, and Brush when /archhud on is active.
+         * Renders the optional compact HUD above the hotbar for ArchBlocks, Wrench, Brush, and Copier
+         * whenever /archhud on is enabled (OFF by default, persisted in config).
          */
         @SubscribeEvent
         public static void onRenderGuiPost(RenderGuiEvent.Post event) {
             Minecraft mc = Minecraft.getInstance();
             if (mc.player == null || mc.level == null || mc.options.hideGui) return;
+            if (!ArchConfig.isShowPlacementStatus()) return;
             HeldTool tool = resolveHeldTool(mc.player);
             if (tool.kind() == HeldKind.NONE) return;
-            if (tool.kind() != HeldKind.COPIER && !ArchConfig.isShowPlacementStatus()) return;
             renderPlacementStatusBar(mc, event.getGuiGraphics(), tool);
         }
 
