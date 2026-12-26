@@ -77,15 +77,14 @@ public class ToolPouchScreen extends AbstractContainerScreen<ToolPouchMenu> {
         gfx.fill(x + 6, y + 24, x + w - 6, y + 25, 0xFF8B8B8B);
         gfx.fill(x + 6, y + 25, x + w - 6, y + 26, 0xFFFFFFFF);
 
-        // Subtitle explaining Copier 1-stack supply slot behavior
-        String hint = "Copier Block Slot (Off-Hand if empty)";
-        int hw = this.font.width(hint);
-        gfx.drawString(this.font, hint, x + (w - hw) / 2, y + 28, 0xFF4A4A4A, false);
+        // Subtitle explaining Copier 1-stack supply slot behavior (fits cleanly inside 176px panel)
+        String hint = "Block Slot (Off-Hand if empty)";
+        drawCenteredFitted(gfx, hint, x + w / 2, y + 28, w - 16, 0xFF4A4A4A, false);
 
         // Dedicated 1-Stack Tool Slot bevelled box (centered at x+79, y+39)
         SawbenchScreen.drawVanillaRecessedBox(gfx, x + 79, y + 39, 18, 18);
         // Subtle "1 Stack" label on the left of the slot
-        gfx.drawString(this.font, "1 Stack", x + 36, y + 44, 0xFF555555, false);
+        drawLeftFitted(gfx, "1 Stack", x + 36, y + 44, 38, 0xFF555555, false);
 
         // Dedicated Copied Block Data info panel for Architect's Copier
         if (this.menu.isCopierMode()) {
@@ -99,7 +98,7 @@ public class ToolPouchScreen extends AbstractContainerScreen<ToolPouchMenu> {
             gfx.fill(bx, by + bh - 1, bx + bw, by + bh, 0xFF475569);
             gfx.fill(bx + bw - 1, by, bx + bw, by + bh, 0xFF475569);
 
-            gfx.drawString(this.font, "Copied Block Info", bx + 6, by + 4, 0xFF55FFFF, true);
+            drawLeftFitted(gfx, "Copied Block Info", bx + 6, by + 4, bw - 12, 0xFF55FFFF, true);
 
             CopiedBlockData copied = ArchitectsCopierItem.getCopiedData(toolStack);
             if (copied != null) {
@@ -129,9 +128,10 @@ public class ToolPouchScreen extends AbstractContainerScreen<ToolPouchMenu> {
                 gfx.drawString(this.font, matTxt, tx, by + 27, 0xFFFFDD66, true);
                 gfx.drawString(this.font, orientTxt, tx, by + 38, 0xFF93C5FD, true);
             } else {
-                gfx.drawString(this.font, "No block copied yet.", bx + 6, by + 20, 0xFF9CA3AF, false);
-                gfx.drawString(this.font, "Shift+Right-Click an ArchBlock", bx + 6, by + 32, 0xFFCBD5E1, false);
-                gfx.drawString(this.font, "to copy its shape & data.", bx + 6, by + 42, 0xFFCBD5E1, false);
+                int infoMaxW = bw - 12;
+                drawLeftFitted(gfx, "No block copied yet.", bx + 6, by + 20, infoMaxW, 0xFF9CA3AF, false);
+                drawLeftFitted(gfx, "Shift+Right-Click an ArchBlock", bx + 6, by + 32, infoMaxW, 0xFFCBD5E1, false);
+                drawLeftFitted(gfx, "to copy its shape & data.", bx + 6, by + 42, infoMaxW, 0xFFCBD5E1, false);
             }
         }
 
@@ -149,8 +149,38 @@ public class ToolPouchScreen extends AbstractContainerScreen<ToolPouchMenu> {
 
     @Override
     protected void renderLabels(GuiGraphics gfx, int mouseX, int mouseY) {
-        gfx.drawString(this.font, this.title, this.titleLabelX, this.titleLabelY, 0xFF404040, false);
+        drawLeftFitted(gfx, this.title.getString(), this.titleLabelX, this.titleLabelY, this.imageWidth - this.titleLabelX - 8, 0xFF404040, false);
         gfx.drawString(this.font, this.playerInventoryTitle, this.inventoryLabelX, this.inventoryLabelY, 0xFF404040, false);
+    }
+
+    private void drawCenteredFitted(GuiGraphics gfx, String text, int centerX, int y, int maxWidth, int color, boolean shadow) {
+        int tw = this.font.width(text);
+        if (tw <= maxWidth || tw <= 0) {
+            gfx.drawString(this.font, text, centerX - tw / 2, y, color, shadow);
+            return;
+        }
+        float scale = (float) maxWidth / (float) tw;
+        float lineH = this.font.lineHeight;
+        gfx.pose().pushPose();
+        gfx.pose().translate(centerX, y + lineH * (1.0f - scale) * 0.5f, 0.0f);
+        gfx.pose().scale(scale, scale, 1.0f);
+        gfx.drawString(this.font, text, -tw / 2, 0, color, shadow);
+        gfx.pose().popPose();
+    }
+
+    private void drawLeftFitted(GuiGraphics gfx, String text, int x, int y, int maxWidth, int color, boolean shadow) {
+        int tw = this.font.width(text);
+        if (tw <= maxWidth || tw <= 0) {
+            gfx.drawString(this.font, text, x, y, color, shadow);
+            return;
+        }
+        float scale = (float) maxWidth / (float) tw;
+        float lineH = this.font.lineHeight;
+        gfx.pose().pushPose();
+        gfx.pose().translate(x, y + lineH * (1.0f - scale) * 0.5f, 0.0f);
+        gfx.pose().scale(scale, scale, 1.0f);
+        gfx.drawString(this.font, text, 0, 0, color, shadow);
+        gfx.pose().popPose();
     }
 
     private String trimToWidth(String text, int maxWidth) {
